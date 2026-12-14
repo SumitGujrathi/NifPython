@@ -28,7 +28,7 @@ TOTP_KEY = os.getenv("UPSTOX_TOTP_KEY")
 ENV_ACCESS_TOKEN = os.getenv("UPSTOX_ACCESS_TOKEN")
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID", "1fpXdodshvwHcduwffOhEK54K-a7a4TmOZF2Q-EgVRzM")
 
-# Support both spelling variants for /positions page password
+# Render.com Environment Variable for /positions page password
 POSITION_PAGE_PASSWORD = (
     os.getenv("POSITION_PAGE_PASSWORD")
     or os.getenv("POSITOIN_PAGE_PASSWORD")
@@ -59,7 +59,7 @@ TRAILING_SL_PERCENT = 5.0
 
 INSTRUMENT_KEYS = {
     "NIFTY": "NSE_INDEX|Nifty 50",
-    "BANKNIFTY": "NSE_INDEX|Nifty Bank",
+    "BANKNIFTY": "NSE_INDEX|Nifty Bank"
 }
 
 OPEN_ORDER_STATUSES = {
@@ -73,9 +73,9 @@ FAILED_ORDER_STATUSES = {
     "rejected", "cancelled", "canceled", "expired", "failed"
 }
 
-AUTH_STATE = {
+AUTH_COOLDOWN = {
     "last_failure_time": 0.0,
-    "cooldown_duration": 300,       # 5 min default; escalates on 429/lockout
+    "cooldown_duration": 300,       # 5 min default; escalates up to 3600s on lockout/429
     "consecutive_failures": 0,
     "last_error": None,
     "last_success_time": 0.0,
@@ -141,7 +141,7 @@ def get_upstox_proxies():
     return None
 
 
-# --- SESSION MANAGEMENT & AUTO-RECOVERY ---
+# --- SESSION MANAGEMENT & AUTOMATED STUCK RECOVERY ---
 def next_330am_ist_timestamp(from_ts: float) -> float:
     dt_ist = datetime.fromtimestamp(from_ts, tz=IST)
     cutoff = dt_ist.replace(hour=3, minute=30, second=0, microsecond=0)
@@ -160,13 +160,13 @@ def load_session_token():
             if token and gen_at > 0 and time.time() < next_330am_ist_timestamp(gen_at):
                 return token
     except Exception as e:
-        AUTH_STATE["last_error"] = f"Session read error: {e}"
+        AUTH_COOLDOWN["last_error"] = f"Session read error: {e}"
     if ENV_ACCESS_TOKEN and ENV_ACCESS_TOKEN.strip():
         return ENV_ACCESS_TOKEN.strip()
     return None
 
 
-def save_session_token(token: str):
+def save_session_token(token):
     try:
         os.makedirs(os.path.dirname(SESSION_FILE_PATH) or ".", exist_ok=True)
         with open(SESSION_FILE_PATH, "w") as f:
@@ -179,7 +179,7 @@ def save_session_token(token: str):
                 f,
             )
     except Exception as e:
-        AUTH_STATE["last_error"] = f"Session write error: {e}"
+        AUTH_COOLDOWN["last_error"] = f"Session write error: {e}"
 
 
 def invalidate_session():
@@ -191,42 +191,42 @@ def invalidate_session():
 
 
 def cooldown_remaining_seconds() -> int:
-    last_fail = float(AUTH_STATE.get("last_failure_time") or 0.0)
-    cd = float(AUTH_STATE.get("cooldown_duration") or 300)
+    last_fail = float(AUTH_COOLDOWN.get("last_failure_time") or 0.0)
+    cd = float(AUTH_COOLDOWN.get("cooldown_duration") or 300)
     if last_fail <= 0:
         return 0
     return max(0, int(cd - (time.time() - last_fail)))
 
 
-def perform_single_auth(force_refresh: bool = False, manual_trigger: bool = False):
+def perform_single_auth(force_refresh=False, manual_trigger=False):
     with AUTH_THREAD_LOCK:
         now = time.time()
 
         if manual_trigger:
-            if now - AUTH_STATE["last_manual_click_time"] < 5:
-                AUTH_STATE["last_error"] = "Please wait a few seconds before clicking Manual Authenticate again."
+            if now - AUTH_COOLDOWN["last_manual_click_time"] < 5:
+                AUTH_COOLDOWN["last_error"] = "Please wait 5 seconds before clicking Manual Authenticate again."
                 return None
-            AUTH_STATE["last_manual_click_time"] = now
+            AUTH_COOLDOWN["last_manual_click_time"] = now
         else:
             if not force_refresh:
                 existing = load_session_token()
                 if existing:
-                    AUTH_STATE["status"] = "AUTHENTICATED"
+                    AUTH_COOLDOWN["status"] = "AUTHENTICATED"
                     return existing
 
             rem = cooldown_remaining_seconds()
             if rem > 0:
-                AUTH_STATE["status"] = "COOLDOWN"
+                AUTH_COOLDOWN["status"] = "COOLDOWN"
                 app.logger.warning(f"Upstox auth in cooldown ({rem}s remaining); skipping login.")
                 return None
 
         if not all([CLIENT_ID, USER_ID, PIN, TOTP_KEY]):
             if ENV_ACCESS_TOKEN and ENV_ACCESS_TOKEN.strip():
-                AUTH_STATE["status"] = "AUTHENTICATED"
+                AUTH_COOLDOWN["status"] = "AUTHENTICATED"
                 return ENV_ACCESS_TOKEN.strip()
             msg = "Missing TOTP credentials (UPSTOX_CLIENT_ID, UPSTOX_USER_ID, UPSTOX_PIN, UPSTOX_TOTP_KEY)."
-            AUTH_STATE["last_error"] = msg
-            AUTH_STATE["status"] = "ERROR"
+            AUTH_COOLDOWN["last_error"] = msg
+            AUTH_COOLDOWN["status"] = "ERROR"
             app.logger.error(msg)
             return None
 
@@ -249,15 +249,15 @@ def perform_single_auth(force_refresh: bool = False, manual_trigger: bool = Fals
                 token = body.get("access_token") or (body.get("data") or {}).get("access_token")
                 if token:
                     save_session_token(token)
-                    AUTH_STATE["last_failure_time"] = 0.0
-                    AUTH_STATE["cooldown_duration"] = 300
-                    AUTH_STATE["consecutive_failures"] = 0
-                    AUTH_STATE["last_error"] = None
-                    AUTH_STATE["last_success_time"] = time.time()
-                    AUTH_STATE["status"] = "AUTHENTICATED"
+                    AUTH_COOLDOWN["last_failure_time"] = 0.0
+                    AUTH_COOLDOWN["cooldown_duration"] = 300
+                    AUTH_COOLDOWN["consecutive_failures"] = 0
+                    AUTH_COOLDOWN["last_error"] = None
+                    AUTH_COOLDOWN["last_success_time"] = time.time()
+                    AUTH_COOLDOWN["status"] = "AUTHENTICATED"
                     if not manual_trigger and force_refresh:
-                        AUTH_STATE["auto_recoveries"] += 1
-                    app.logger.info("Upstox TOTP authentication succeeded.")
+                        AUTH_COOLDOWN["auto_recoveries"] += 1
+                    app.logger.info("Upstox TOTP token generated and cached.")
                     return token
 
             err_msg = (
@@ -267,49 +267,49 @@ def perform_single_auth(force_refresh: bool = False, manual_trigger: bool = Fals
                 or f"HTTP {res.status_code}"
             )
             full_err = f"HTTP {res.status_code}: {err_msg}"
-            AUTH_STATE["last_failure_time"] = time.time()
-            AUTH_STATE["consecutive_failures"] += 1
-            AUTH_STATE["last_error"] = full_err
-            AUTH_STATE["status"] = "ERROR"
+            AUTH_COOLDOWN["last_failure_time"] = time.time()
+            AUTH_COOLDOWN["consecutive_failures"] += 1
+            AUTH_COOLDOWN["last_error"] = full_err
+            AUTH_COOLDOWN["status"] = "ERROR"
 
             lower_err = str(full_err).lower()
             if res.status_code in (429, 403) or any(k in lower_err for k in ("lockout", "paused", "rate", "too many")):
-                AUTH_STATE["cooldown_duration"] = min(3600, max(1800, AUTH_STATE["cooldown_duration"] * 2))
+                AUTH_COOLDOWN["cooldown_duration"] = min(3600, max(1800, AUTH_COOLDOWN["cooldown_duration"] * 2))
             else:
-                AUTH_STATE["cooldown_duration"] = min(1800, 300 * AUTH_STATE["consecutive_failures"])
+                AUTH_COOLDOWN["cooldown_duration"] = min(1800, 300 * AUTH_COOLDOWN["consecutive_failures"])
 
             app.logger.error(f"Upstox TOTP auth failed: {full_err}")
         except Exception as e:
             full_err = f"Auth exception: {e}"
-            AUTH_STATE["last_failure_time"] = time.time()
-            AUTH_STATE["consecutive_failures"] += 1
-            AUTH_STATE["last_error"] = full_err
-            AUTH_STATE["status"] = "ERROR"
-            AUTH_STATE["cooldown_duration"] = min(1800, 300 * AUTH_STATE["consecutive_failures"])
+            AUTH_COOLDOWN["last_failure_time"] = time.time()
+            AUTH_COOLDOWN["consecutive_failures"] += 1
+            AUTH_COOLDOWN["last_error"] = full_err
+            AUTH_COOLDOWN["status"] = "ERROR"
+            AUTH_COOLDOWN["cooldown_duration"] = min(1800, 300 * AUTH_COOLDOWN["consecutive_failures"])
             app.logger.error(full_err)
 
         return None
 
 
-def get_valid_token(auto_recover: bool = True):
+def get_valid_token(auto_recover=True):
     token = load_session_token()
     if token:
-        AUTH_STATE["status"] = "AUTHENTICATED"
+        AUTH_COOLDOWN["status"] = "AUTHENTICATED"
         return token
     if auto_recover:
         return perform_single_auth(force_refresh=True, manual_trigger=False)
     return None
 
 
-def report_token_stuck(reason: str = "Token expired or rejected by Upstox"):
-    AUTH_STATE["stuck_detections"] += 1
-    AUTH_STATE["last_error"] = reason
+def report_token_stuck(reason="Token expired or rejected by Upstox"):
+    AUTH_COOLDOWN["stuck_detections"] += 1
+    AUTH_COOLDOWN["last_error"] = reason
     invalidate_session()
     if cooldown_remaining_seconds() == 0:
         perform_single_auth(force_refresh=True, manual_trigger=False)
 
 
-def _auth_watchdog_loop(interval_sec: int = 60):
+def _auth_watchdog_loop(interval_sec=60):
     while not WATCHDOG_STOP_EVENT.is_set():
         try:
             token = load_session_token()
@@ -320,7 +320,7 @@ def _auth_watchdog_loop(interval_sec: int = 60):
         WATCHDOG_STOP_EVENT.wait(interval_sec)
 
 
-def start_auth_watchdog(interval_sec: int = 60):
+def start_auth_watchdog(interval_sec=60):
     global WATCHDOG_THREAD
     if WATCHDOG_THREAD and WATCHDOG_THREAD.is_alive():
         return
@@ -393,7 +393,7 @@ def update_upstox_static_ip(primary_ip, secondary_ip=None):
         )
         rj = res.json() if res.content else {}
         if res.status_code == 200 and rj.get("status") == "success":
-            return True, f"Static IP Registered ({clean_p})! Existing session token kept."
+            return True, f"Static IP Registered ({clean_p})!"
         err = rj.get("errors", [{}])[0].get("message") if isinstance(rj.get("errors"), list) and rj.get("errors") else res.text
         return False, f"Static IP Update Rejected ({res.status_code}): {err}"
     except Exception as e:
@@ -620,12 +620,12 @@ def modify_upstox_regular_order(order_id, quantity, price, trigger_price=0.0, or
         return False, f"Order Modify Exception: {e}"
 
 
-# --- AUTH ROUTES & MANUAL AUTHENTICATE UI WIDGET ---
+# --- MANUAL AUTHENTICATE BUTTON WIDGET & ENDPOINTS ---
 AUTH_WIDGET_HTML = """
-<div id="upstox-auth-bar" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:10px 14px;border:1px solid #d0d7de;border-radius:8px;background:#f8fafc;font-family:sans-serif;font-size:13px;">
+<div id="upstox-auth-bar" style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;padding:12px 16px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc;font-family:system-ui,-apple-system,sans-serif;font-size:13px;margin-bottom:16px;">
   <div><strong>Upstox Auth:</strong> <span id="auth-status-text">Checking...</span></div>
   <div id="auth-cooldown-text" style="color:#64748b;"></div>
-  <button id="btn-manual-auth" type="button" onclick="triggerManualAuth()" style="padding:6px 12px;border:none;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;font-weight:600;">
+  <button id="btn-manual-auth" type="button" onclick="triggerManualAuth()" style="padding:7px 14px;border:none;border-radius:6px;background:#2563eb;color:#fff;cursor:pointer;font-weight:600;">
     Manual Authenticate
   </button>
   <span id="auth-feedback-msg" style="color:#0f172a;"></span>
@@ -682,15 +682,15 @@ def api_auth_status():
     rem = cooldown_remaining_seconds()
     return jsonify({
         "has_valid_token": bool(token),
-        "status": "COOLDOWN" if rem > 0 else ("AUTHENTICATED" if token else AUTH_STATE["status"]),
+        "status": "COOLDOWN" if rem > 0 else ("AUTHENTICATED" if token else AUTH_COOLDOWN["status"]),
         "cooldown_remaining_sec": rem,
-        "consecutive_failures": AUTH_STATE["consecutive_failures"],
-        "stuck_detections": AUTH_STATE["stuck_detections"],
-        "auto_recoveries": AUTH_STATE["auto_recoveries"],
-        "last_error": AUTH_STATE["last_error"],
+        "consecutive_failures": AUTH_COOLDOWN["consecutive_failures"],
+        "stuck_detections": AUTH_COOLDOWN["stuck_detections"],
+        "auto_recoveries": AUTH_COOLDOWN["auto_recoveries"],
+        "last_error": AUTH_COOLDOWN["last_error"],
         "last_success_ist": (
-            datetime.fromtimestamp(AUTH_STATE["last_success_time"], tz=IST).strftime("%Y-%m-%d %H:%M:%S IST")
-            if AUTH_STATE["last_success_time"] > 0 else None
+            datetime.fromtimestamp(AUTH_COOLDOWN["last_success_time"], tz=IST).strftime("%Y-%m-%d %H:%M:%S IST")
+            if AUTH_COOLDOWN["last_success_time"] > 0 else None
         ),
     })
 
@@ -699,29 +699,53 @@ def api_auth_status():
 def api_auth_manual_login():
     data = request.get_json(silent=True) or {}
     if data.get("clear_cooldown") is True:
-        AUTH_STATE["last_failure_time"] = 0.0
+        AUTH_COOLDOWN["last_failure_time"] = 0.0
     invalidate_session()
     token = perform_single_auth(force_refresh=True, manual_trigger=True)
     ok = bool(token)
-    msg = "Upstox authentication succeeded and token cached." if ok else (AUTH_STATE["last_error"] or "Authentication failed.")
+    msg = "Upstox authentication succeeded and token cached." if ok else (AUTH_COOLDOWN["last_error"] or "Authentication failed.")
     return jsonify({
         "success": ok,
         "message": msg,
         "has_valid_token": bool(load_session_token()),
         "cooldown_remaining_sec": cooldown_remaining_seconds(),
-        "last_error": AUTH_STATE["last_error"],
+        "last_error": AUTH_COOLDOWN["last_error"],
     }), (200 if ok else 400)
 
 
+@app.route("/", methods=["GET"])
+def home():
+    return render_template_string(
+        f"""<!doctype html>
+        <html>
+          <head><title>Upstox Algo Auth</title></head>
+          <body style="font-family:system-ui,-apple-system,sans-serif;padding:24px;max-width:900px;margin:auto;">
+            <h2>Upstox Algo Authentication &amp; Recovery</h2>
+            {AUTH_WIDGET_HTML}
+          </body>
+        </html>"""
+    )
+
+
 @app.route("/auth-panel", methods=["GET"])
-def auth_panel_page():
+def auth_panel():
     return render_template_string(
         f"<!doctype html><html><head><title>Upstox Auth</title></head><body style='padding:24px;'>{AUTH_WIDGET_HTML}</body></html>"
     )
 
 
-# TODO: Paste your remaining functions (e.g. process_dynamic_sl_and_target), Flask routes,
-# and HTML templates here, embedding {{ AUTH_WIDGET_HTML | safe }} wherever you want the button.
+@app.errorhandler(404)
+def handle_not_found(e):
+    if request.path.startswith("/api/"):
+        return jsonify({"success": False, "error": f"Endpoint not found: {request.path}"}), 404
+    return redirect("/")
+
+
+# ==============================================================================
+# PASTE THE REMAINING LINES OF YOUR ORIGINAL main.py BELOW THIS LINE
+# (starting after `def process_dynamic_sl_and_target(positions, gtt_orders, default_sl_pct=None, default_tar...`)
+# ==============================================================================
+
 
 start_auth_watchdog(interval_sec=60)
 
