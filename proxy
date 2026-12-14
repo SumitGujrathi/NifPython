@@ -69,7 +69,15 @@ FAILED_ORDER_STATUSES = {
     "rejected", "cancelled", "canceled", "expired", "failed"
 }
 
-AUTH_COOLDOWN = {"last_failure_time": 0, "cooldown_duration": 1500}
+# Smart progressive auth state (short 15s->120s backoff instead of 25-min lockout)
+AUTH_STATE = {
+    "last_failure_time": 0.0,
+    "consecutive_failures": 0,
+    "cooldown_duration": 15,
+    "last_error": "",
+    "last_success_method": "",
+    "env_token_invalid": False
+}
 
 # --- PERSISTENT HTTP CONNECTION POOL ---
 HTTP_SESSION = requests.Session()
@@ -124,69 +132,168 @@ def get_upstox_proxies():
         return {"http": clean, "https": clean}
     return None
 
-# --- SESSION MANAGEMENT ---
+# --- UPSTOX OAUTH URL & RESILIENT SESSION MANAGEMENT ---
+def get_upstox_oauth_url(state="dashboard"):
+    if not CLIENT_ID:
+        return ""
+    redir = (REDIRECT_URI or "").strip()
+    try:
+        if request and request.url_root and ("127.0.0.1" in redir or "localhost" in redir):
+            if "127.0.0.1" not in request.url_root and "localhost" not in request.url_root:
+                redir = request.url_root.rstrip("/") + "/"
+    except Exception:
+        pass
+    params = urllib.parse.urlencode({
+        "response_type": "code",
+        "client_id": str(CLIENT_ID).strip(),
+        "redirect_uri": redir,
+        "state": state
+    })
+    return f"https://api.upstox.com/v2/login/authorization/dialog?{params}"
+
 def load_session_token():
     try:
         if os.path.exists(SESSION_FILE_PATH):
             with open(SESSION_FILE_PATH, "r") as f:
                 data = json.load(f)
-                if time.time() - data.get("generated_at", 0) < 43200:
-                    return data.get("access_token")
+                gen_at = float(data.get("generated_at", 0) or 0)
+                tok = (data.get("access_token") or "").strip()
+                if tok and (time.time() - gen_at) < 43200:
+                    # Upstox tokens expire daily at 3:30 AM IST
+                    now_ist = datetime.now(IST)
+                    gen_ist = datetime.fromtimestamp(gen_at, tz=IST)
+                    cutoff_today = now_ist.replace(hour=3, minute=30, second=0, microsecond=0)
+                    if not (now_ist >= cutoff_today and gen_ist < cutoff_today):
+                        return tok
     except Exception:
         pass
-    if ENV_ACCESS_TOKEN and ENV_ACCESS_TOKEN.strip():
+    if ENV_ACCESS_TOKEN and ENV_ACCESS_TOKEN.strip() and not AUTH_STATE.get("env_token_invalid"):
         return ENV_ACCESS_TOKEN.strip()
     return None
 
-def save_session_token(token):
+def save_session_token(token, method="TOTP"):
+    clean_tok = str(token or "").strip()
+    if not clean_tok:
+        return
     try:
         with open(SESSION_FILE_PATH, "w") as f:
-            json.dump({"access_token": token, "generated_at": time.time()}, f)
+            json.dump({"access_token": clean_tok, "generated_at": time.time(), "method": method}, f)
     except Exception:
         pass
+    AUTH_STATE["last_failure_time"] = 0.0
+    AUTH_STATE["consecutive_failures"] = 0
+    AUTH_STATE["cooldown_duration"] = 15
+    AUTH_STATE["last_error"] = ""
+    AUTH_STATE["last_success_method"] = method
 
-def invalidate_session():
+def invalidate_session(mark_env_invalid=True):
+    if mark_env_invalid:
+        AUTH_STATE["env_token_invalid"] = True
     if os.path.exists(SESSION_FILE_PATH):
         try:
             os.remove(SESSION_FILE_PATH)
         except Exception:
             pass
 
-def perform_single_auth(force_refresh=False):
+def _extract_upstox_error(res):
+    try:
+        rj = res.json() if res.content else {}
+        errs = rj.get("errors")
+        if isinstance(errs, list) and errs:
+            return errs[0].get("message") or errs[0].get("errorCode") or str(errs[0])
+        if rj.get("message"):
+            return str(rj["message"])
+    except Exception:
+        pass
+    return (res.text or f"HTTP {res.status_code}")[:180]
+
+def perform_single_auth(force_refresh=False, manual_override=False):
     with AUTH_THREAD_LOCK:
-        if not force_refresh:
+        if manual_override:
+            AUTH_STATE["last_failure_time"] = 0.0
+            AUTH_STATE["consecutive_failures"] = 0
+            AUTH_STATE["cooldown_duration"] = 15
+            AUTH_STATE["last_error"] = ""
+            invalidate_session(mark_env_invalid=True)
+        elif not force_refresh:
             existing = load_session_token()
             if existing:
                 return existing
+
         now = time.time()
-        if now - AUTH_COOLDOWN["last_failure_time"] < AUTH_COOLDOWN["cooldown_duration"]:
+        elapsed = now - AUTH_STATE["last_failure_time"]
+        if not manual_override and AUTH_STATE["last_failure_time"] > 0 and elapsed < AUTH_STATE["cooldown_duration"]:
             return None
-        if not all([CLIENT_ID, USER_ID, PIN, TOTP_KEY]):
-            return ENV_ACCESS_TOKEN.strip() if (ENV_ACCESS_TOKEN and ENV_ACCESS_TOKEN.strip()) else None
-        try:
-            clean_totp = str(TOTP_KEY).strip().upper().replace(" ", "").replace("-", "")
-            totp_code = str(pyotp.TOTP(clean_totp).now()).zfill(6)
-            res = HTTP_SESSION.post(
-                "https://api.upstox.com/v2/totp-login/authorization/token",
-                json={"totp": totp_code, "pin": str(PIN).strip()},
-                headers={"accept": "application/json", "Content-Type": "application/json", "x-api-key": str(CLIENT_ID).strip()},
-                proxies=get_upstox_proxies(),
-                timeout=8
-            )
-            if res.status_code == 200:
-                jd = res.json()
-                token = jd.get("access_token") or jd.get("data", {}).get("access_token")
-                if token:
-                    save_session_token(token)
-                    AUTH_COOLDOWN["last_failure_time"] = 0
-                    return token
-            AUTH_COOLDOWN["last_failure_time"] = time.time()
-        except Exception:
-            AUTH_COOLDOWN["last_failure_time"] = time.time()
+
+        missing = [k for k, v in [("UPSTOX_CLIENT_ID", CLIENT_ID), ("UPSTOX_PIN", PIN), ("UPSTOX_TOTP_KEY", TOTP_KEY)] if not (v and str(v).strip())]
+        if missing:
+            AUTH_STATE["last_error"] = f"Missing Render Env Var(s): {', '.join(missing)}. Use OAuth Login button or add them."
+            AUTH_STATE["last_failure_time"] = time.time()
+            return None
+
+        clean_totp = str(TOTP_KEY).strip().upper().replace(" ", "").replace("-", "")
+        clean_pin = str(PIN).strip()
+        clean_cid = str(CLIENT_ID).strip()
+        proxies = get_upstox_proxies()
+
+        last_err = ""
+        # Try up to 2 attempts in case of transient timeout or TOTP boundary tick
+        for attempt in range(2):
+            try:
+                totp_code = str(pyotp.TOTP(clean_totp).now()).zfill(6)
+                res = HTTP_SESSION.post(
+                    "https://api.upstox.com/v2/totp-login/authorization/token",
+                    json={"totp": totp_code, "pin": clean_pin},
+                    headers={
+                        "accept": "application/json",
+                        "Content-Type": "application/json",
+                        "x-api-key": clean_cid
+                    },
+                    proxies=proxies,
+                    timeout=8
+                )
+                if res.status_code == 200:
+                    jd = res.json()
+                    token = jd.get("access_token") or jd.get("data", {}).get("access_token")
+                    if token:
+                        save_session_token(token, method="TOTP")
+                        return token
+                    last_err = "Upstox returned 200 OK without access_token."
+                else:
+                    last_err = f"HTTP {res.status_code}: {_extract_upstox_error(res)}"
+                    # Do not retry bad PIN/API key immediately; retry only transient/TOTP errors
+                    if res.status_code in (401, 403) and "totp" not in last_err.lower():
+                        break
+            except Exception as e:
+                last_err = f"Connection error: {e}"
+
+            if attempt == 0:
+                time.sleep(1.2)
+
+        fails = AUTH_STATE["consecutive_failures"] + 1
+        AUTH_STATE["consecutive_failures"] = fails
+        AUTH_STATE["last_failure_time"] = time.time()
+        # Progressive short backoff: 15s -> 30s -> 60s -> max 120s (never 25 mins)
+        AUTH_STATE["cooldown_duration"] = min(120, 15 * (2 ** min(fails - 1, 3)))
+        AUTH_STATE["last_error"] = last_err or "Unknown authentication error."
         return None
 
 def get_valid_token():
-    return load_session_token() or perform_single_auth()
+    return load_session_token() or perform_single_auth(force_refresh=False, manual_override=False)
+
+def get_auth_status_payload():
+    tok = load_session_token()
+    now = time.time()
+    rem = 0
+    if not tok and AUTH_STATE["last_failure_time"] > 0:
+        rem = max(0, int(AUTH_STATE["cooldown_duration"] - (now - AUTH_STATE["last_failure_time"])))
+    return {
+        "authenticated": bool(tok),
+        "method": AUTH_STATE.get("last_success_method") or ("ENV_TOKEN" if tok else "NONE"),
+        "cooldown_remaining": rem,
+        "last_error": AUTH_STATE.get("last_error", ""),
+        "oauth_url": get_upstox_oauth_url("dashboard")
+    }
 
 # --- STATIC IP CHECK & REGISTRATION ---
 def get_current_outbound_ip():
@@ -243,9 +350,9 @@ def update_upstox_static_ip(primary_ip, secondary_ip=None):
         )
         rj = res.json() if res.content else {}
         if res.status_code == 200 and rj.get("status") == "success":
-            invalidate_session()
-            new_tok = perform_single_auth(force_refresh=True)
-            note = "Session refreshed via TOTP." if new_tok else "Please re-authenticate."
+            invalidate_session(mark_env_invalid=True)
+            new_tok = perform_single_auth(force_refresh=True, manual_override=True)
+            note = "Session refreshed via TOTP." if new_tok else "Please click Re-Authenticate."
             return True, f"Static IP Registered ({clean_p})! {note}"
         err = rj.get("errors", [{}])[0].get("message") if isinstance(rj.get("errors"), list) and rj.get("errors") else res.text
         return False, f"Static IP Update Rejected ({res.status_code}): {err}"
@@ -933,7 +1040,7 @@ def get_cached_expiries(symbol, headers):
             timeout=5
         )
         if res.status_code == 401:
-            invalidate_session()
+            invalidate_session(mark_env_invalid=True)
             new_tok = perform_single_auth(force_refresh=True)
             if new_tok:
                 headers["Authorization"] = f"Bearer {new_tok}"
@@ -946,7 +1053,7 @@ def get_cached_expiries(symbol, headers):
             with CACHE_LOCK:
                 if symbol in EXPIRY_CACHE and EXPIRY_CACHE[symbol]["expiries"]:
                     return EXPIRY_CACHE[symbol]["expiries"], None
-            return [], f"Expiry lookup failed: {res.text}"
+            return [], f"Expiry lookup failed (HTTP {res.status_code}): {_extract_upstox_error(res)}"
 
         expiries = sorted(list(set(item["expiry"] for item in res.json().get("data", []))))
         if expiries:
@@ -988,7 +1095,7 @@ def resolve_monthly_expiry_date(symbol, expiry_month, headers):
 def prepare_evaluated_order(cfg):
     token = get_valid_token()
     if not token:
-        return None, "Upstox token unavailable or authentication paused."
+        return None, f"Upstox authentication required ({AUTH_STATE.get('last_error') or 'click Re-Authenticate'})."
 
     headers = {"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {token}"}
     symbol = cfg["symbol"]
@@ -1088,7 +1195,7 @@ def prepare_evaluated_order(cfg):
 def submit_upstox_evaluated_order(evaluated_order):
     token = get_valid_token()
     if not token:
-        return False, "Authentication token missing or paused.", False
+        return False, "Authentication token missing or expired.", False
 
     headers = {"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {token}"}
     proxies = get_upstox_proxies()
@@ -1392,7 +1499,7 @@ def _download_and_parse_gsheet(symbol, sheet_name):
         idx_ce_delta = find_col(["ce delta"])
         idx_pe_delta = find_col(["pe delta"])
         idx_ce_theta = find_col(["ce theta"])
-        idx_pe_theta = find_col(["pe theta"])
+        idx_pe_theta = find_col(["ce theta"])
         idx_ce_vega = find_col(["ce vega"])
         idx_pe_vega = find_col(["pe vega"])
         idx_ce_gamma = find_col(["ce gamma"])
@@ -1409,7 +1516,6 @@ def _download_and_parse_gsheet(symbol, sheet_name):
         idx_main_vol = find_col(["main volatility", "main_vol", "volatility"])
         idx_new_sig = find_col(["new signal", "signal", "sig"])
 
-        # Col AF (31) = 5 Min Signal, Col AG (32) = 15 Min Signal, Col AH (33) = 30 Min Signal, Col AI (34) = 1 HR Signal
         idx_sig_5m = find_col(["5 min signal", "5min signal", "5_min_signal", "5m signal", "5 min sig"], 31)
         idx_sig_15m = find_col(["15 min signal", "15min signal", "15_min_signal", "15m signal", "15 min sig"], 32)
         idx_sig_30m = find_col(["30 min signal", "30min signal", "30_min_signal", "30m signal", "30 min sig"], 33)
@@ -1552,7 +1658,8 @@ def fetch_upstox_positions():
     token = get_valid_token()
     if not token:
         LAST_DIAGNOSTICS["upstox_status"] = "NO_TOKEN"
-        return [], [], [], 0.0, 0.0, 0.0, "Authentication paused or invalid."
+        err_msg = AUTH_STATE.get("last_error") or "Authentication required. Click Re-Authenticate."
+        return [], [], [], 0.0, 0.0, 0.0, err_msg
 
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     proxies = get_upstox_proxies()
@@ -1570,11 +1677,11 @@ def fetch_upstox_positions():
             gtt_res = fut_gtt.result()
 
         if pos_res.status_code == 401:
-            invalidate_session()
+            invalidate_session(mark_env_invalid=True)
             token = perform_single_auth(force_refresh=True)
             if not token:
                 LAST_DIAGNOSTICS["upstox_status"] = "AUTH_EXPIRED"
-                return [], [], [], 0.0, 0.0, 0.0, "Session expired."
+                return [], [], [], 0.0, 0.0, 0.0, f"Session expired: {AUTH_STATE.get('last_error', 'Re-authenticate required.')}"
             headers["Authorization"] = f"Bearer {token}"
             with ThreadPoolExecutor(max_workers=3) as ex:
                 fut_pos = ex.submit(_get_endpoint, "https://api.upstox.com/v2/portfolio/short-term-positions")
@@ -1719,6 +1826,16 @@ def fetch_single_expiry_chain(instrument_key, expiry_date, headers, use_cache=Tr
             headers=headers,
             timeout=5
         )
+        if res.status_code == 401:
+            invalidate_session(mark_env_invalid=True)
+            new_tok = perform_single_auth(force_refresh=True)
+            if new_tok:
+                headers["Authorization"] = f"Bearer {new_tok}"
+                res = HTTP_SESSION.get(
+                    f"https://api.upstox.com/v2/option/chain?instrument_key={urllib.parse.quote(instrument_key)}&expiry_date={expiry_date}",
+                    headers=headers,
+                    timeout=5
+                )
         if res.status_code == 200:
             data = res.json().get("data", [])
             if data:
@@ -1735,7 +1852,8 @@ def fetch_single_expiry_chain(instrument_key, expiry_date, headers, use_cache=Tr
 def fetch_option_chain(symbol, selected_expiry="ALL"):
     token = get_valid_token()
     if not token:
-        return None, None, [], "Authentication paused to protect account from lockout."
+        detail = AUTH_STATE.get("last_error") or "Click 'Re-Authenticate Now' or 'Upstox OAuth Login' to connect."
+        return None, None, [], f"Upstox Authentication Required — {detail}"
     instrument_key = INSTRUMENT_KEYS.get(symbol, "NSE_INDEX|Nifty 50")
     headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
     try:
@@ -1771,7 +1889,6 @@ def process_option_data(symbol, selected_expiry="ALL"):
     spot_price = chain_data[0].get("underlying_spot_price", 0) if chain_data else 0
     step = 100 if symbol == "BANKNIFTY" else 50
     atm_strike = round(spot_price / step) * step if step > 0 else spot_price
-    # 25 strikes up & 25 strikes down from Spot ATM Strike (51 strikes total)
     min_s, max_s = atm_strike - (25 * step), atm_strike + (25 * step)
     strike_map = {}
 
@@ -1843,9 +1960,13 @@ MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
         .metric-card { background: #f8f9fa; padding: 10px 16px; border-radius: 6px; border-left: 4px solid #007bff; }
         .pcr-bullish { border-left-color: #28a745; color: #1e7e34; }
         .pcr-bearish { border-left-color: #dc3545; color: #bd2130; }
-        .btn { display: inline-block; padding: 8px 16px; color: #fff; background-color: #007bff; text-decoration: none; border-radius: 4px; margin-right: 10px; font-weight: 500; }
+        .btn { display: inline-block; padding: 8px 16px; color: #fff; background-color: #007bff; text-decoration: none; border-radius: 4px; margin-right: 6px; font-weight: 600; font-size: 13px; border: none; cursor: pointer; }
         .btn-success { background-color: #28a745; }
         .btn-purple { background-color: #6f42c1; }
+        .btn-auth { background-color: #f59e0b; color: #111827; font-weight: 700; }
+        .btn-auth:hover { background-color: #d97706; color: #fff; }
+        .btn-oauth { background-color: #0d9488; color: #ffffff; font-weight: 700; }
+        .btn-oauth:hover { background-color: #0f766e; }
         select { padding: 8px 12px; font-size: 14px; border-radius: 4px; border: 1px solid #ced4da; outline: none; font-weight: 600; }
         .table-container { overflow-x: auto; background: #fff; border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
         table { width: 100%; border-collapse: collapse; min-width: 1300px; }
@@ -1859,7 +1980,7 @@ MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
         .greek-col, .order-col { font-size: 12px; color: #495057; }
         .strike-normal { background-color: #e2e8f0; font-weight: bold; }
         .atm-spot { background-color: #facc15 !important; color: #000 !important; font-weight: bold; font-size: 14px; border: 2px solid #ca8a04 !important; }
-        .error-msg { color: #dc3545; font-weight: bold; padding: 12px; background: #f8d7da; border-radius: 4px; }
+        .error-msg { color: #991b1b; font-weight: bold; padding: 14px 16px; background: #fee2e2; border: 1px solid #ef4444; border-radius: 6px; margin-bottom: 14px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
     </style>
 </head>
 <body>
@@ -1876,7 +1997,7 @@ MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
             <div class="metric-card"><strong>Total Put OI:</strong> {{ "{:,}".format(total_pe_oi) }}</div>
             <div class="metric-card"><strong>Last Updated (IST):</strong> {{ updated }}</div>
         </div>
-        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+        <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
             <a href="/?symbol=NIFTY&expiry={{ expiry }}" class="btn">View NIFTY</a>
             <a href="/?symbol=BANKNIFTY&expiry={{ expiry }}" class="btn">View BANKNIFTY</a>
             <form method="GET" action="/" style="display: inline-flex; align-items: center; gap: 6px; margin: 0;">
@@ -1889,9 +2010,20 @@ MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
             </form>
             <a href="/analysis?symbol={{ symbol }}&expiry={{ expiry }}" class="btn btn-purple">📊 Open Analysis Dashboard</a>
             <a href="/download?symbol={{ symbol }}&expiry={{ expiry }}" class="btn btn-success">Download Full CSV</a>
+            <button type="button" id="btnManualReauthMain" class="btn btn-auth" onclick="triggerManualReauth(this)">🔑 Re-Authenticate Now</button>
+            {% if oauth_url %}<a href="{{ oauth_url }}" class="btn btn-oauth">🌐 Upstox OAuth Login</a>{% endif %}
         </div>
     </div>
-    {% if error %}<div class="error-msg">Error: {{ error }}</div>{% else %}
+
+    {% if error %}
+    <div class="error-msg">
+        <span>⚠️ Error: {{ error }}</span>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-auth" onclick="triggerManualReauth(this)">🔑 Re-Authenticate Now (TOTP)</button>
+            {% if oauth_url %}<a href="{{ oauth_url }}" class="btn btn-oauth">🌐 Manual Upstox Login</a>{% endif %}
+        </div>
+    </div>
+    {% else %}
     <div class="table-container">
         <table>
             <thead>
@@ -1914,11 +2046,34 @@ MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
         </table>
     </div>
     {% endif %}
+
+    <script>
+        function triggerManualReauth(btn) {
+            const origText = btn.innerText;
+            btn.disabled = true;
+            btn.innerText = "⏳ Authenticating...";
+            fetch('/api/auth/relogin', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => {
+                    if (d.success) {
+                        window.location.reload();
+                    } else {
+                        alert("Authentication Failed: " + (d.message || "Check Render Env Vars or use Upstox OAuth Login."));
+                        btn.disabled = false;
+                        btn.innerText = origText;
+                    }
+                })
+                .catch(e => {
+                    alert("Network error during authentication: " + e);
+                    btn.disabled = false;
+                    btn.innerText = origText;
+                });
+        }
+    </script>
 </body>
 </html>"""
 
-# --- ANALYSIS DASHBOARD TEMPLATE (FREEZABLE ZOOM + SMOOTH LEFT/RIGHT DRAG PANNING) ---
-# --- ANALYSIS DASHBOARD TEMPLATE (BOTTOM-RIGHT + / - ZOOM & < / > LEFT-RIGHT PAN) ---
+# --- ANALYSIS DASHBOARD TEMPLATE (BOTTOM-RIGHT + / - ZOOM & < / > LEFT-RIGHT PAN + MANUAL AUTH BUTTON) ---
 ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
 <html>
 <head>
@@ -1929,8 +2084,12 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
         h2 { color: #38bdf8; margin-bottom: 5px; }
         .subtitle { color: #94a3b8; font-size: 14px; margin-bottom: 20px; }
         .nav-bar { display: flex; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; align-items: center; background: #1e293b; padding: 15px; border-radius: 10px; }
-        .btn { padding: 9px 18px; color: #fff; background-color: #3b82f6; text-decoration: none; border-radius: 6px; font-weight: 600; font-size: 14px; border: none; cursor: pointer; }
+        .btn { padding: 9px 16px; color: #fff; background-color: #3b82f6; text-decoration: none; border-radius: 6px; font-weight: 600; font-size: 13px; border: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
         .btn-table { background-color: #64748b; }
+        .btn-auth { background-color: #f59e0b; color: #0f172a; font-weight: 800; }
+        .btn-auth:hover { background-color: #d97706; color: #ffffff; }
+        .btn-oauth { background-color: #0d9488; color: #ffffff; font-weight: 700; }
+        .btn-oauth:hover { background-color: #0f766e; }
         .btn-dl { background-color: #10b981; font-size: 12px; padding: 6px 12px; text-decoration: none; color: #fff; border-radius: 6px; font-weight: bold; }
         .btn-wheel-lock { background-color: #334155; color: #cbd5e1; border: 1px solid #475569; padding: 6px 11px; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer; }
         .btn-wheel-lock.unlocked { background-color: #065f46; color: #34d399; border-color: #10b981; }
@@ -1947,7 +2106,7 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
         .chart-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 10px; }
         .chart-title { font-size: 18px; font-weight: bold; color: #f8fafc; }
         .timer-badge { background: #0284c7; color: #ffffff; padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: bold; }
-        .error-msg { color: #f87171; font-weight: bold; padding: 15px; background: #450a0a; border-radius: 8px; }
+        .error-msg { color: #fca5a5; font-weight: bold; padding: 14px 16px; background: #450a0a; border: 1px solid #ef4444; border-radius: 8px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
         .canvas-wrap { position: relative; height: 430px; width: 100%; }
         .canvas-wrap canvas { touch-action: pan-y; user-select: none; }
 
@@ -2042,13 +2201,21 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
             <option value="theta">Theta Time Decay</option>
         </select>
 
-        <div style="margin-left: auto; display: flex; align-items: center; gap: 12px;">
+        <div style="margin-left: auto; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <button type="button" id="btnTopReauth" class="btn btn-auth" onclick="triggerManualReauth(this)" title="Force Fresh Upstox Login Now">🔑 Re-Authenticate</button>
+            {% if oauth_url %}<a href="{{ oauth_url }}" class="btn btn-oauth" title="Manual Upstox OAuth Login">🌐 Upstox Login</a>{% endif %}
             <span class="timer-badge" id="syncBadge">Auto Sync: <span id="countdown">10</span>s</span>
             <a href="/?symbol={{ symbol }}&expiry={{ expiry }}" class="btn btn-table">📋 Back to Table View</a>
         </div>
     </div>
 
-    <div id="errorContainer" class="error-msg" style="display: none;"></div>
+    <div id="errorContainer" class="error-msg" style="display: none;">
+        <span id="errorText">Error: Authentication required.</span>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" id="btnBannerReauth" class="btn btn-auth" onclick="triggerManualReauth(this)">🔑 Authenticate Now (TOTP)</button>
+            {% if oauth_url %}<a href="{{ oauth_url }}" class="btn btn-oauth">🌐 Manual Upstox Login</a>{% endif %}
+        </div>
+    </div>
 
     <div class="metrics-grid">
         <div class="card" style="border-left-color: #facc15;"><div class="card-title">Spot Price / ATM</div><div class="card-value" id="cardSpot" style="color: #facc15;">Loading...</div></div>
@@ -2176,6 +2343,39 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
 
         const wheelZoomEnabled = { analysis: false, history: false, signal: false };
         const DATE_PALETTE = ['#38bdf8', '#facc15', '#4ade80', '#f472b6', '#a78bfa', '#fb923c', '#2dd4bf'];
+
+        function triggerManualReauth(btn) {
+            const origText = btn ? btn.innerText : "🔑 Re-Authenticate";
+            if (btn) {
+                btn.disabled = true;
+                btn.innerText = "⏳ Authenticating...";
+            }
+            fetch('/api/auth/relogin', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => {
+                    const errEl = document.getElementById("errorContainer");
+                    const errTxt = document.getElementById("errorText");
+                    if (d.success) {
+                        errEl.style.display = "none";
+                        fetchDataInBackground(true);
+                    } else {
+                        errEl.style.display = "flex";
+                        errTxt.innerText = "Error: " + (d.message || "Authentication failed. Try Upstox Login button.");
+                    }
+                })
+                .catch(e => {
+                    const errEl = document.getElementById("errorContainer");
+                    const errTxt = document.getElementById("errorText");
+                    errEl.style.display = "flex";
+                    errTxt.innerText = "Error: Network failure during authentication (" + e + ")";
+                })
+                .finally(() => {
+                    if (btn) {
+                        btn.disabled = false;
+                        btn.innerText = origText;
+                    }
+                });
+        }
 
         function getChartInstance(chartKey) {
             if (chartKey === 'analysis') return myChart;
@@ -2855,7 +3055,12 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
 
         function renderPageData(data) {
             const errEl = document.getElementById("errorContainer");
-            if (data.error) { errEl.style.display = "block"; errEl.innerText = "Error: " + data.error; return; }
+            const errTxt = document.getElementById("errorText");
+            if (data.error) {
+                errEl.style.display = "flex";
+                errTxt.innerText = "Error: " + data.error;
+                return;
+            }
             errEl.style.display = "none";
 
             if (Array.isArray(data.expiries) && data.expiries.length > 0) {
@@ -3003,6 +3208,7 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
     </script>
 </body>
 </html>"""
+
 # --- PASSWORD LOGIN TEMPLATE FOR /positions ---
 POSITIONS_LOGIN_HTML_TEMPLATE = """<!DOCTYPE html>
 <html>
@@ -3162,6 +3368,8 @@ POSITIONS_HTML_TEMPLATE = """<!DOCTYPE html>
         .latency-badge { background: #0f172a; border: 1px solid #334155; color: #34d399; padding: 4px 10px; border-radius: 12px; font-size: 11px; font-weight: 700; font-family: monospace; }
         .btn-lock-page { background: #334155; color: #f8fafc; border: 1px solid #475569; padding: 4px 11px; border-radius: 12px; font-size: 11px; font-weight: 700; cursor: pointer; }
         .btn-lock-page:hover { background: #dc2626; border-color: #ef4444; }
+        .btn-reauth-pos { background: #f59e0b; color: #0f172a; border: none; padding: 4px 11px; border-radius: 12px; font-size: 11px; font-weight: 800; cursor: pointer; }
+        .btn-reauth-pos:hover { background: #d97706; color: #fff; }
         .static-ip-bar { background: #131c31; border: 1px solid #334155; border-radius: 10px; padding: 12px 18px; margin-bottom: 14px; display: none; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
         .ip-chip { background: #0f172a; border: 1px solid #334155; padding: 4px 10px; border-radius: 6px; font-family: monospace; font-size: 13px; color: #38bdf8; }
         .ip-ok { color: #34d399; font-weight: bold; font-size: 12px; }
@@ -3205,7 +3413,7 @@ POSITIONS_HTML_TEMPLATE = """<!DOCTYPE html>
         tr:nth-child(even){ background-color: #172554; }
         .status-open { background-color: #065f46; color: #34d399; padding: 3px 8px; border-radius: 12px; font-weight: bold; font-size: 11px; }
         .status-closed { background-color: #334155; color: #94a3b8; padding: 3px 8px; border-radius: 12px; font-weight: bold; font-size: 11px; }
-        .error-msg { color: #f87171; font-weight: bold; padding: 15px; background: #450a0a; border-radius: 8px; margin-bottom: 20px; }
+        .error-msg { color: #fca5a5; font-weight: bold; padding: 15px; background: #450a0a; border: 1px solid #ef4444; border-radius: 8px; margin-bottom: 20px; display: none; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 
         .modal-backdrop { position: fixed; inset: 0; background: rgba(2, 6, 23, 0.82); display: none; align-items: center; justify-content: center; z-index: 9999; }
         .modal-card { background: #1e293b; border: 2px solid #38bdf8; border-radius: 12px; padding: 22px 26px; width: 420px; max-width: 92vw; box-shadow: 0 20px 35px rgba(0,0,0,0.6); }
@@ -3223,7 +3431,8 @@ POSITIONS_HTML_TEMPLATE = """<!DOCTYPE html>
     <h2>🔐 Private Live Trade & Positions Dashboard</h2>
     <div class="subtitle">
         <span>High-Speed Parallel Upstox Engine (B7 Signal Exit, B8 3:20 PM Exit, Edit Open Orders & Dynamic SL/Target)</span>
-        <div style="display: flex; align-items: center; gap: 8px;">
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn-reauth-pos" onclick="triggerPosReauth(this)" title="Force Fresh Upstox Login">🔑 Re-Authenticate</button>
             <span class="latency-badge" id="latencyBadge">Upstox: -ms | Sheet: -ms</span>
             <span class="timer-badge" id="syncBadge">Fast Sync: <span id="countdown">3</span>s</span>
             <form method="POST" style="margin: 0;">
@@ -3286,7 +3495,10 @@ POSITIONS_HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
     </div>
 
-    <div id="errorContainer" class="error-msg" style="display: none;"></div>
+    <div id="errorContainer" class="error-msg">
+        <span id="errorText">Error Fetching Positions</span>
+        <button type="button" class="btn-reauth-pos" onclick="triggerPosReauth(this)">🔑 Authenticate Now</button>
+    </div>
 
     <div class="metrics-grid">
         <div class="card" id="cardTotalPnlBox"><div class="card-title">Total Overall P&L</div><div class="card-value" id="valTotalPnl">₹ 0.00</div></div>
@@ -3390,6 +3602,20 @@ POSITIONS_HTML_TEMPLATE = """<!DOCTYPE html>
         const POLL_INTERVAL_SEC = 3;
         let timerSeconds = POLL_INTERVAL_SEC, isSyncing = false, latestEvaluatedOrder = null, detectedOutboundIp = "";
         let latestOrdersList = [], latestGttList = [];
+
+        function triggerPosReauth(btn) {
+            const origText = btn ? btn.innerText : "🔑 Re-Authenticate";
+            if (btn) { btn.disabled = true; btn.innerText = "⏳ Authenticating..."; }
+            fetch('/api/auth/relogin', { method: 'POST' })
+                .then(r => r.json())
+                .then(d => {
+                    showToast((d.success ? "✅ " : "❌ ") + d.message, d.success ? "success" : "error");
+                    if (d.success) fetchPositionsInBackground();
+                })
+                .finally(() => {
+                    if (btn) { btn.disabled = false; btn.innerText = origText; }
+                });
+        }
 
         function revealStaticIpBarIfNeeded(forceShow = false) {
             const params = new URLSearchParams(window.location.search);
@@ -3681,7 +3907,8 @@ POSITIONS_HTML_TEMPLATE = """<!DOCTYPE html>
                 .then(data => {
                     if (!data) return;
                     const errEl = document.getElementById("errorContainer");
-                    if (data.error) { errEl.style.display = "block"; errEl.innerText = "Error Fetching Positions: " + data.error; }
+                    const errTxt = document.getElementById("errorText");
+                    if (data.error) { errEl.style.display = "flex"; errTxt.innerText = "Error Fetching Positions: " + data.error; }
                     else { errEl.style.display = "none"; }
 
                     latestOrdersList = data.orders || [];
@@ -3757,10 +3984,30 @@ POSITIONS_HTML_TEMPLATE = """<!DOCTYPE html>
 def health():
     return "OK", 200
 
+@app.route("/api/auth/status", methods=["GET"])
+def api_auth_status():
+    return jsonify(get_auth_status_payload())
+
+@app.route("/api/auth/relogin", methods=["POST"])
+def api_auth_relogin():
+    tok = perform_single_auth(force_refresh=True, manual_override=True)
+    if tok:
+        return jsonify({
+            "success": True,
+            "message": "Authenticated with Upstox successfully!",
+            "auth": get_auth_status_payload()
+        })
+    return jsonify({
+        "success": False,
+        "message": AUTH_STATE.get("last_error") or "TOTP login failed. Check Render env vars or use Upstox Login.",
+        "auth": get_auth_status_payload()
+    })
+
 @app.route("/api/diagnostics")
 def api_diagnostics():
     return jsonify({
         "diagnostics": LAST_DIAGNOSTICS,
+        "auth": get_auth_status_payload(),
         "cache_sizes": {
             "expiry_entries": len(EXPIRY_CACHE),
             "chain_entries": len(CHAIN_CACHE),
@@ -3783,20 +4030,43 @@ def index():
     code = request.args.get("code")
     if code:
         try:
+            redir = (REDIRECT_URI or "").strip()
+            if request.url_root and ("127.0.0.1" in redir or "localhost" in redir):
+                if "127.0.0.1" not in request.url_root and "localhost" not in request.url_root:
+                    redir = request.url_root.rstrip("/") + "/"
             res = HTTP_SESSION.post(
                 "https://api.upstox.com/v2/login/authorization/token",
-                data={"code": code, "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "redirect_uri": REDIRECT_URI, "grant_type": "authorization_code"},
+                data={"code": code, "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET, "redirect_uri": redir, "grant_type": "authorization_code"},
                 headers={"accept": "application/json", "Content-Type": "application/x-www-form-urlencoded"},
+                proxies=get_upstox_proxies(),
                 timeout=8
             )
             if res.status_code == 200:
-                save_session_token(res.json().get("access_token"))
-        except Exception:
-            pass
+                tok = res.json().get("access_token")
+                if tok:
+                    save_session_token(tok, method="OAUTH")
+            else:
+                AUTH_STATE["last_error"] = f"OAuth Exchange Failed ({res.status_code}): {_extract_upstox_error(res)}"
+        except Exception as e:
+            AUTH_STATE["last_error"] = f"OAuth Exchange Error: {e}"
     symbol = request.args.get("symbol", "NIFTY").upper()
     selected_expiry = request.args.get("expiry", "ALL")
     rows, spot_price, atm_strike, expiry, expiries, updated, pcr, t_ce, t_pe, error = process_option_data(symbol, selected_expiry)
-    return render_template_string(MAIN_HTML_TEMPLATE, symbol=symbol, rows=rows, spot_price=spot_price, atm_strike=atm_strike, expiry=expiry, expiries=expiries, updated=updated, pcr=pcr, total_ce_oi=t_ce, total_pe_oi=t_pe, error=error)
+    return render_template_string(
+        MAIN_HTML_TEMPLATE,
+        symbol=symbol,
+        rows=rows,
+        spot_price=spot_price,
+        atm_strike=atm_strike,
+        expiry=expiry,
+        expiries=expiries,
+        updated=updated,
+        pcr=pcr,
+        total_ce_oi=t_ce,
+        total_pe_oi=t_pe,
+        error=error,
+        oauth_url=get_upstox_oauth_url("main")
+    )
 
 @app.route("/analysis", methods=["GET"])
 def analysis():
@@ -3807,7 +4077,13 @@ def analysis():
     if token:
         headers = {"Accept": "application/json", "Authorization": f"Bearer {token}"}
         expiries, _ = get_cached_expiries(symbol, headers)
-    return render_template_string(ANALYSIS_HTML_TEMPLATE, symbol=symbol, expiry=selected_expiry, expiries=expiries or [])
+    return render_template_string(
+        ANALYSIS_HTML_TEMPLATE,
+        symbol=symbol,
+        expiry=selected_expiry,
+        expiries=expiries or [],
+        oauth_url=get_upstox_oauth_url("analysis")
+    )
 
 def _handle_protected_positions_page():
     if request.method == "POST":
@@ -3869,66 +4145,99 @@ def api_history():
     range_days_map = {"1day": 1, "3day": 3, "1week": 7, "2week": 14, "1month": 30, "3month": 90}
     days_count = range_days_map.get(day_range, 1)
 
-    unique_dates = []
+    valid_dates = []
     seen_dates = set()
-    for s in snapshots:
-        d = s.get("date_str", "").strip()
+    for s in reversed(snapshots):
+        d = s.get("date_str") or (s["datetime"].split(" ")[0] if " " in s["datetime"] else "")
         if d and d not in seen_dates:
             seen_dates.add(d)
-            unique_dates.append(d)
+            valid_dates.append(d)
+        if len(valid_dates) >= days_count:
+            break
 
-    if unique_dates:
-        allowed_dates = set(unique_dates[-days_count:])
-        filtered = [s for s in snapshots if s.get("date_str", "").strip() in allowed_dates]
-    else:
-        max_pts = {"1day": 80, "3day": 240, "1week": 560, "2week": 1120, "1month": 2400, "3month": 7200}.get(day_range, 80)
-        filtered = snapshots[-max_pts:]
+    allowed_dates = set(valid_dates)
+    filtered = [s for s in snapshots if (s.get("date_str") or (s["datetime"].split(" ")[0] if " " in s["datetime"] else "")) in allowed_dates] if allowed_dates else snapshots
 
-    if len(filtered) > 1500:
-        step = max(1, len(filtered) // 1500)
-        filtered = filtered[::step]
+    if chart_type == "signal":
+        return jsonify({"history": filtered[-1500:]})
 
-    return jsonify({"history": filtered, "count": len(filtered), "day_range": day_range, "timeframe": timeframe, "sheet": target_sheet})
+    tf_minutes = {"1minute": 1, "3minute": 3, "5minute": 5, "15minute": 15, "30minute": 30, "60minute": 60, "day": 1440}.get(timeframe, 5)
+    bucket_sec = tf_minutes * 60
+    grouped = {}
+    for s in filtered:
+        ts = s.get("timestamp", 0)
+        key = (ts // bucket_sec) if ts > 0 else s.get("datetime", "")
+        if key not in grouped:
+            grouped[key] = dict(s)
+        else:
+            existing_sig = grouped[key].get("new_signal", "")
+            grouped[key].update(s)
+            if existing_sig in ("B", "BE", "S", "SE") and not s.get("new_signal"):
+                grouped[key]["new_signal"] = existing_sig
 
-@app.route("/api/data", methods=["GET"])
-def api_data():
-    symbol = request.args.get("symbol", "NIFTY").upper()
-    selected_expiry = request.args.get("expiry", "ALL")
-    rows, spot_price, atm_strike, expiry, expiries, updated, pcr, t_ce, t_pe, error = process_option_data(symbol, selected_expiry)
-    return jsonify({"symbol": symbol, "rows": rows, "spot_price": spot_price, "atm_strike": atm_strike, "expiry": expiry, "expiries": expiries, "updated": updated, "pcr": pcr, "total_ce_oi": t_ce, "total_pe_oi": t_pe, "error": error})
+    result = list(grouped.values())[-1500:]
+    return jsonify({"history": result})
 
 @app.route("/api/modify_order", methods=["POST"])
 @require_positions_auth
 def api_modify_order():
     body = request.get_json(silent=True) or {}
     kind = str(body.get("kind", "")).strip().upper()
+
     if kind == "REGULAR":
-        ok, msg = modify_upstox_regular_order(
-            order_id=body.get("order_id"),
-            quantity=body.get("quantity", 1),
-            price=body.get("price", 0),
-            trigger_price=body.get("trigger_price", 0),
-            order_type=body.get("order_type", "LIMIT"),
-            validity=body.get("validity", "DAY")
-        )
+        order_id = str(body.get("order_id", "")).strip()
+        order_type = str(body.get("order_type", "LIMIT")).strip().upper()
+        try:
+            qty = int(body.get("quantity", 0))
+            price = float(body.get("price", 0.0) or 0.0)
+            trigger_price = float(body.get("trigger_price", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Invalid numeric values for quantity/price/trigger."})
+        validity = str(body.get("validity", "DAY")).strip().upper() or "DAY"
+        ok, msg = modify_upstox_regular_order(order_id, qty, price, trigger_price, order_type, validity)
         return jsonify({"success": ok, "message": msg})
-    elif kind == "GTT":
+
+    if kind == "GTT":
         gtt_id = str(body.get("gtt_order_id", "")).strip()
+        if not gtt_id:
+            return jsonify({"success": False, "message": "GTT Order ID is required."})
+        try:
+            qty = int(body.get("quantity", 0))
+            entry_p = float(body.get("entry_price", 0.0) or 0.0)
+            tgt_p = float(body.get("target_price", 0.0) or 0.0)
+            sl_p = float(body.get("sl_price", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "Invalid numeric values for GTT order."})
+
+        if qty <= 0 or entry_p <= 0:
+            return jsonify({"success": False, "message": "GTT Quantity and Entry Trigger must be > 0."})
+
         _, _, gtt_orders, _, _, _, err = fetch_upstox_positions()
         if err:
-            return jsonify({"success": False, "message": f"Failed to fetch GTT details: {err}"})
+            return jsonify({"success": False, "message": f"Could not fetch GTT details: {err}"})
         target_gtt = next((g for g in gtt_orders if str(g.get("gtt_order_id")) == gtt_id), None)
         if not target_gtt:
-            return jsonify({"success": False, "message": f"GTT Order '{gtt_id}' not found."})
+            return jsonify({"success": False, "message": f"GTT order '{gtt_id}' not found."})
+
         ok, msg = modify_upstox_gtt_sl_target(
-            gtt_order=target_gtt,
-            new_sl=body.get("sl_price"),
-            new_target=body.get("target_price"),
-            new_entry=body.get("entry_price"),
-            new_qty=body.get("quantity")
+            target_gtt,
+            new_sl=round_tick(sl_p) if sl_p > 0 else 0.0,
+            new_target=round_tick(tgt_p) if tgt_p > 0 else 0.0,
+            new_entry=round_tick(entry_p),
+            new_qty=qty
         )
+        if ok:
+            ts = str(target_gtt.get("trading_symbol", "")).strip().upper()
+            tsl_state = load_dynamic_tsl_state()
+            if ts and ts in tsl_state.get("contracts", {}):
+                if sl_p > 0:
+                    tsl_state["contracts"][ts]["current_sl"] = round_tick(sl_p)
+                if tgt_p > 0:
+                    tsl_state["contracts"][ts]["current_target"] = round_tick(tgt_p)
+                save_dynamic_tsl_state(tsl_state)
         return jsonify({"success": ok, "message": msg})
-    return jsonify({"success": False, "message": "Invalid modification type."})
+
+    return jsonify({"success": False, "message": "Unknown order kind specified."})
 
 @app.route("/api/cancel_open_order", methods=["POST"])
 @require_positions_auth
@@ -3936,11 +4245,15 @@ def api_cancel_open_order():
     body = request.get_json(silent=True) or {}
     kind = str(body.get("kind", "")).strip().upper()
     oid = str(body.get("id", "")).strip()
+    if not oid:
+        return jsonify({"success": False, "message": "Order ID is required."})
+
     token = get_valid_token()
-    if not token or not oid:
-        return jsonify({"success": False, "message": "Token or Order ID missing."})
+    if not token:
+        return jsonify({"success": False, "message": "Upstox token unavailable."})
     headers = {"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {token}"}
     proxies = get_upstox_proxies()
+
     if kind == "GTT":
         ok, msg = cancel_upstox_gtt_order(oid, headers, proxies)
     else:
@@ -3952,202 +4265,218 @@ def api_cancel_open_order():
 def api_manual_order_action():
     body = request.get_json(silent=True) or {}
     action = str(body.get("action", "")).upper()
-    with ORDER_EXECUTION_LOCK:
-        state = load_auto_order_state()
-        if action == "CANCEL":
-            sig = body.get("signature", "")
-            if sig and sig not in state["cancelled_signatures"]:
-                state["cancelled_signatures"].append(sig)
-                save_auto_order_state(state)
-            return jsonify({"success": True, "message": "Order preview cancelled. Will stay hidden until DASHBOARD parameters change."})
-        elif action == "RESET":
-            state["cancelled_signatures"] = []
+    state = load_auto_order_state()
+
+    if action == "CANCEL":
+        sig = body.get("signature", "")
+        if sig and sig not in state["cancelled_signatures"]:
+            state["cancelled_signatures"].append(sig)
             save_auto_order_state(state)
-            return jsonify({"success": True, "message": "Cancelled order preview reset."})
-        elif action == "PLACE":
+        return jsonify({"success": True, "message": "Manual order cancelled. No order sent to Upstox."})
+
+    if action == "RESET":
+        state["cancelled_signatures"] = []
+        save_auto_order_state(state)
+        return jsonify({"success": True, "message": "Cancelled state reset."})
+
+    if action == "PLACE":
+        with ORDER_EXECUTION_LOCK:
             cfg, cfg_err = fetch_dashboard_order_config(force_fresh=True)
             if cfg_err or not cfg:
-                return jsonify({"success": False, "message": f"Cannot verify DASHBOARD sheet: {cfg_err}"})
-            evaluated, eval_err = prepare_evaluated_order(cfg)
-            if eval_err or not evaluated:
-                return jsonify({"success": False, "message": eval_err or "Order evaluation failed."})
+                return jsonify({"success": False, "message": cfg_err or "Could not read DASHBOARD sheet."})
+
+            evaluated = body.get("evaluated_order")
+            if not evaluated:
+                evaluated, eval_err = prepare_evaluated_order(cfg)
+                if eval_err or not evaluated:
+                    return jsonify({"success": False, "message": eval_err or "Order evaluation failed."})
+
             positions, orders, gtt_orders, _, _, _, pos_err = fetch_upstox_positions()
             if pos_err:
-                return jsonify({"success": False, "message": f"Cannot verify active positions/orders: {pos_err}"})
+                return jsonify({"success": False, "message": f"Cannot verify active trades: {pos_err}"})
+
             guard = evaluate_trade_guards(
-                evaluated["symbol"],
-                evaluated["option_type"],
-                cfg["max_active_trades"],
-                positions,
-                orders,
-                gtt_orders,
-                state.get("recent_submissions", {})
+                evaluated["symbol"], evaluated["option_type"], cfg.get("max_active_trades", 1),
+                positions, orders, gtt_orders, state.get("recent_submissions", {})
             )
             if not guard["allowed"]:
                 return jsonify({"success": False, "message": guard["reason"]})
-            ok, msg, is_ip_err = submit_upstox_evaluated_order(evaluated)
+
+            ok, msg, is_ip_block = submit_upstox_evaluated_order(evaluated)
             if ok:
-                state.setdefault("recent_submissions", {})[evaluated["duplicate_key"]] = get_ist_now().timestamp()
+                now_ts = get_ist_now().timestamp()
+                state["recent_submissions"][evaluated["signature"]] = now_ts
+                state["recent_submissions"][evaluated["duplicate_key"]] = now_ts
                 save_auto_order_state(state)
-            return jsonify({"success": ok, "message": msg, "show_static_ip_bar": is_ip_err})
-    return jsonify({"success": False, "message": "Invalid action."})
+            return jsonify({"success": ok, "message": msg, "show_static_ip_bar": is_ip_block})
+
+    return jsonify({"success": False, "message": "Unsupported action."})
 
 @app.route("/api/positions", methods=["GET"])
 @require_positions_auth
 def api_positions():
-    cycle_t0 = time.time()
+    t_cycle = time.time()
     with ThreadPoolExecutor(max_workers=2) as ex:
         fut_upstox = ex.submit(fetch_upstox_positions)
         fut_cfg = ex.submit(fetch_dashboard_order_config, False)
-        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, error = fut_upstox.result()
+        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, err = fut_upstox.result()
         cfg, cfg_err = fut_cfg.result()
 
-    ist_now = get_ist_now()
-    now_ts = ist_now.timestamp()
-    sheet_sync_str = ist_now.strftime("%H:%M:%S IST")
-    is_after_320_pm = (ist_now.hour > 15) or (ist_now.hour == 15 and ist_now.minute >= 20)
+    state = load_auto_order_state()
+    tsl_updates = []
+    if not err:
+        tsl_updates = process_dynamic_sl_and_target(
+            positions, gtt_orders,
+            cfg.get("sl_percent") if cfg else None,
+            cfg.get("target_percent") if cfg else None
+        )
 
     order_engine = {
-        "manual_order": "Manual",
-        "want_to_trade": "NO",
-        "active_trade_count": 0,
-        "max_active_trades": 1,
-        "exit_condition": "NONE",
         "signal_exit_b7": "NO",
         "auto_exit_320_b8": "NO",
-        "sheet_synced_at": sheet_sync_str,
-        "status_message": "",
-        "show_manual_panel": False,
-        "evaluated_order": None,
-        "is_cancelled": False,
+        "manual_order": "Manual",
+        "want_to_trade": "NO",
+        "max_active_trades": 1,
+        "active_trade_count": 0,
+        "exit_condition": "",
         "guard_blocked": False,
         "guard_reason": "",
+        "status_message": "",
+        "sheet_synced_at": get_ist_now().strftime("%H:%M:%S IST"),
+        "show_manual_panel": False,
+        "is_cancelled": False,
+        "evaluated_order": None,
         "auto_execution_notice": None,
         "auto_execution_ok": False,
         "exit_execution_notice": None,
         "exit_execution_ok": False,
         "show_static_ip_bar": False,
-        "tsl_updates": []
+        "tsl_updates": tsl_updates
     }
 
     if cfg_err or not cfg:
-        order_engine["status_message"] = f"DASHBOARD Sheet Error: {cfg_err}"
+        order_engine["status_message"] = cfg_err or "Unable to read DASHBOARD sheet."
     else:
+        sig_exit_b7 = cfg.get("signal_exit_b7", "NO")
+        auto_exit_320_b8 = cfg.get("auto_exit_320_b8", "NO")
+        exit_cond = cfg.get("exit_condition", "")
+        order_engine["signal_exit_b7"] = sig_exit_b7
+        order_engine["auto_exit_320_b8"] = auto_exit_320_b8
         order_engine["manual_order"] = cfg["manual_order"]
         order_engine["want_to_trade"] = cfg["want_to_trade"]
-        order_engine["max_active_trades"] = cfg["max_active_trades"]
-        order_engine["exit_condition"] = cfg["exit_condition"] or "NONE"
-        order_engine["signal_exit_b7"] = cfg.get("signal_exit_b7", "NO")
-        order_engine["auto_exit_320_b8"] = cfg.get("auto_exit_320_b8", "NO")
+        order_engine["max_active_trades"] = cfg.get("max_active_trades", 1)
+        order_engine["exit_condition"] = exit_cond
 
-        if not error:
-            order_engine["tsl_updates"] = process_dynamic_sl_and_target(
-                positions, gtt_orders, cfg["sl_percent"], cfg["target_percent"]
-            )
+        now_ist = get_ist_now()
+        now_ts = now_ist.timestamp()
+        exit_cooldowns = state.setdefault("exit_cooldowns", {})
+        exit_triggered_this_cycle = False
 
-        with ORDER_EXECUTION_LOCK:
-            state = load_auto_order_state()
-            exit_cooldowns = state.setdefault("exit_cooldowns", {})
-
-            # 1) 3:20 PM AUTO-EXIT CHECK (Cell B8 == YES)
-            if not error and cfg.get("auto_exit_320_b8") == "YES" and is_after_320_pm:
-                eod_key = f"EOD_320_{get_ist_today_str()}"
-                if (now_ts - float(exit_cooldowns.get(eod_key, 0))) >= 30:
-                    ok_eod, msg_eod = execute_targeted_or_full_exit(
+        # --- PRIORITY 1: 3:20 PM AUTO EXIT WHEN B8 == YES ---
+        if not err and auto_exit_320_b8 == "YES" and (now_ist.hour > 15 or (now_ist.hour == 15 and now_ist.minute >= 20)):
+            with ORDER_EXECUTION_LOCK:
+                last_320_ts = float(exit_cooldowns.get("TIME_320_EXIT", 0))
+                if (now_ts - last_320_ts) >= 20:
+                    ex_ok, ex_msg = execute_targeted_or_full_exit(
                         positions, orders, gtt_orders,
                         target_underlying=None, target_opt_type=None, only_options=False
                     )
-                    if msg_eod:
-                        exit_cooldowns[eod_key] = now_ts
+                    if ex_msg is not None:
+                        exit_cooldowns["TIME_320_EXIT"] = now_ts
                         save_auto_order_state(state)
-                        order_engine["exit_execution_notice"] = f"⏰ 3:20 PM Auto Exit (B8=YES): {msg_eod}"
-                        order_engine["exit_execution_ok"] = bool(ok_eod)
-                        order_engine["status_message"] = f"⏰ 3:20 PM Auto Exit Triggered (B8=YES)!"
-                        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, _ = fetch_upstox_positions()
+                        exit_triggered_this_cycle = True
+                        order_engine["exit_execution_notice"] = f"⏰ 3:20 PM Auto Exit (B8=YES): {ex_msg}"
+                        order_engine["exit_execution_ok"] = bool(ex_ok)
+                        order_engine["status_message"] = f"⏰ 3:20 PM Exit Executed ({ex_msg})"
+                        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, err = fetch_upstox_positions()
 
-            # 2) SIGNAL EXIT CONDITION CHECK (Only active if Cell B7 == YES AND Cell B29 is BE or SE)
-            exit_cond = cfg.get("exit_condition", "")
-            if not error and cfg.get("signal_exit_b7") == "YES" and exit_cond in ("BE", "SE"):
-                target_opt = "CE" if exit_cond == "BE" else "PE"
-                target_sym = cfg["symbol"]
-                exit_key = f"EXIT_{target_sym}_{target_opt}_{exit_cond}"
-
-                if (now_ts - float(exit_cooldowns.get(exit_key, 0))) >= 15:
-                    ok_exit, msg_exit = execute_targeted_or_full_exit(
+        # --- PRIORITY 2: B7 == YES AND B29 == BE / SE EXIT ---
+        if not exit_triggered_this_cycle and not err and sig_exit_b7 == "YES" and exit_cond in ("BE", "SE"):
+            target_opt = "CE" if exit_cond == "BE" else "PE"
+            cooldown_key = f"SIGNAL_EXIT_{exit_cond}"
+            with ORDER_EXECUTION_LOCK:
+                last_exit_ts = float(exit_cooldowns.get(cooldown_key, 0))
+                if (now_ts - last_exit_ts) >= 12:
+                    ex_ok, ex_msg = execute_targeted_or_full_exit(
                         positions, orders, gtt_orders,
-                        target_underlying=target_sym, target_opt_type=target_opt, only_options=True
+                        target_underlying=None,
+                        target_opt_type=target_opt,
+                        only_options=True
                     )
-                    if msg_exit:
-                        exit_cooldowns[exit_key] = now_ts
+                    if ex_msg is not None:
+                        exit_cooldowns[cooldown_key] = now_ts
                         save_auto_order_state(state)
-                        order_engine["exit_execution_notice"] = f"🚨 Signal Exit Triggered (B7=YES, B29={exit_cond} → Close {target_sym} {target_opt}): {msg_exit}"
-                        order_engine["exit_execution_ok"] = bool(ok_exit)
-                        order_engine["status_message"] = f"🚨 Signal Exit ({exit_cond}): Closed {target_sym} {target_opt} positions & orders."
-                        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, _ = fetch_upstox_positions()
-                    elif not order_engine["status_message"]:
-                        order_engine["status_message"] = f"Signal Exit Ready (B7=YES, B29={exit_cond}): No open {target_sym} {target_opt} positions/orders."
-            elif cfg.get("signal_exit_b7") != "YES" and exit_cond in ("BE", "SE") and not order_engine["status_message"]:
-                order_engine["status_message"] = f"Signal Exit Paused (B7=NO, B29={exit_cond})."
+                        exit_triggered_this_cycle = True
+                        order_engine["exit_execution_notice"] = f"🚨 Signal Exit (B7=YES & B29={exit_cond} -> All {target_opt} Exit): {ex_msg}"
+                        order_engine["exit_execution_ok"] = bool(ex_ok)
+                        order_engine["status_message"] = f"🚨 {exit_cond} Exit Executed ({ex_msg})"
+                        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, err = fetch_upstox_positions()
 
-            # 3) ENTRY CONDITION CHECK (B17 Want to Trade == YES)
-            base_guard = evaluate_trade_guards(
-                cfg["symbol"],
-                cfg["option_type"],
-                cfg["max_active_trades"],
-                positions,
-                orders,
-                gtt_orders,
-                state.get("recent_submissions", {})
-            )
-            order_engine["active_trade_count"] = base_guard["active_count"]
+        # --- ENTRY ORDER EVALUATION & EXECUTION ---
+        guard = evaluate_trade_guards(
+            cfg["symbol"], cfg["option_type"], cfg.get("max_active_trades", 1),
+            positions, orders, gtt_orders, state.get("recent_submissions", {})
+        )
+        order_engine["active_trade_count"] = guard["active_count"]
+        order_engine["guard_blocked"] = not guard["allowed"]
+        order_engine["guard_reason"] = guard["reason"]
 
-            if cfg["want_to_trade"] != "YES":
-                if not order_engine["status_message"]:
-                    order_engine["status_message"] = "Waiting: DASHBOARD B17 (Want to Trade) is NO."
-            elif cfg.get("auto_exit_320_b8") == "YES" and is_after_320_pm:
-                order_engine["status_message"] = "Trading Halted: Past 3:20 PM IST with B8 Auto-Exit enabled."
+        if exit_triggered_this_cycle:
+            pass
+        elif sig_exit_b7 == "YES" and exit_cond in ("BE", "SE"):
+            target_opt = "CE" if exit_cond == "BE" else "PE"
+            order_engine["status_message"] = f"B7=YES & B29={exit_cond}: No open {target_opt} positions/orders remaining."
+        elif cfg["want_to_trade"] != "YES":
+            order_engine["status_message"] = "Want to Trade (B17) is NO — Order Engine Idle."
+        else:
+            evaluated, eval_err = prepare_evaluated_order(cfg)
+            if eval_err or not evaluated:
+                order_engine["status_message"] = eval_err or "Order evaluation failed."
             else:
-                if not base_guard["allowed"]:
-                    order_engine["guard_blocked"] = True
-                    order_engine["guard_reason"] = base_guard["reason"]
+                order_engine["evaluated_order"] = evaluated
+                sig, dup_key = evaluated["signature"], evaluated["duplicate_key"]
 
-                evaluated, eval_err = prepare_evaluated_order(cfg)
-                if eval_err or not evaluated:
-                    order_engine["status_message"] = f"Order Prep Warning: {eval_err}"
-                else:
-                    sig = evaluated["signature"]
-                    dup_key = evaluated["duplicate_key"]
-                    order_engine["evaluated_order"] = evaluated
-
+                if cfg["manual_order"] == "Manual":
                     if sig in state.get("cancelled_signatures", []):
                         order_engine["is_cancelled"] = True
-                        order_engine["status_message"] = "Order preview cancelled by user."
-                    elif cfg["manual_order"] == "Manual":
+                        order_engine["status_message"] = "Manual Order Cancelled by User (Click Reload to restore)."
+                    elif not guard["allowed"]:
                         order_engine["show_manual_panel"] = True
-                        order_engine["status_message"] = (
-                            f"Manual Approval Required ({evaluated['symbol']} {evaluated['selected_strike']} {evaluated['option_type']} @ ₹{evaluated['entry_price']})."
-                            if base_guard["allowed"] else f"Manual Preview ({base_guard['reason']})"
-                        )
+                        order_engine["status_message"] = guard["reason"]
                     else:
-                        if not base_guard["allowed"]:
-                            order_engine["status_message"] = f"Auto Mode Paused: {base_guard['reason']}"
-                        else:
-                            ok, msg, is_ip_err = submit_upstox_evaluated_order(evaluated)
-                            if is_ip_err:
-                                order_engine["show_static_ip_bar"] = True
-                            if ok:
-                                state.setdefault("recent_submissions", {})[dup_key] = get_ist_now().timestamp()
-                                save_auto_order_state(state)
-                                order_engine["auto_execution_notice"] = f"⚡ AUTO-ORDER EXECUTED: {msg}"
-                                order_engine["auto_execution_ok"] = True
-                                order_engine["status_message"] = f"Auto Order Placed ({evaluated['symbol']} {evaluated['selected_strike']} {evaluated['option_type']})."
-                            else:
-                                order_engine["auto_execution_notice"] = f"⚠️ Auto Order Failed: {msg}"
-                                order_engine["auto_execution_ok"] = False
-                                order_engine["status_message"] = f"Auto Order Failed: {msg}"
+                        order_engine["show_manual_panel"] = True
+                        order_engine["status_message"] = f"Manual Mode: Ready for Approval ({guard['active_count']}/{guard['max_active_trades']} active)."
+                else:
+                    if not guard["allowed"]:
+                        order_engine["status_message"] = f"Auto Mode: {guard['reason']}"
+                    else:
+                        with ORDER_EXECUTION_LOCK:
+                            fresh_state = load_auto_order_state()
+                            fresh_subs = fresh_state.get("recent_submissions", {})
+                            now_ts2 = get_ist_now().timestamp()
+                            last_sub_ts = max(float(fresh_subs.get(sig, 0)), float(fresh_subs.get(dup_key, 0)))
 
-    LAST_DIAGNOSTICS["total_cycle_ms"] = int((time.time() - cycle_t0) * 1000)
-    LAST_DIAGNOSTICS["updated_at"] = sheet_sync_str
+                            if (now_ts2 - last_sub_ts) < 30:
+                                order_engine["status_message"] = "Auto Mode: Order already submitted recently (Duplicate Guard)."
+                            else:
+                                ok, msg, is_ip_block = submit_upstox_evaluated_order(evaluated)
+                                if ok:
+                                    fresh_subs[sig] = now_ts2
+                                    fresh_subs[dup_key] = now_ts2
+                                    save_auto_order_state(fresh_state)
+                                    order_engine["auto_execution_notice"] = f"⚡ Auto Order Executed: {msg}"
+                                    order_engine["auto_execution_ok"] = True
+                                    order_engine["status_message"] = f"Auto Order Placed ({evaluated['symbol']} {evaluated['selected_strike']} {evaluated['option_type']})"
+                                    positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, err = fetch_upstox_positions()
+                                else:
+                                    if is_ip_block:
+                                        order_engine["show_static_ip_bar"] = True
+                                    order_engine["auto_execution_notice"] = f"⚠️ Auto Order Failed: {msg}"
+                                    order_engine["auto_execution_ok"] = False
+                                    order_engine["status_message"] = f"Auto Order Failed: {msg}"
+
+    LAST_DIAGNOSTICS["total_cycle_ms"] = int((time.time() - t_cycle) * 1000)
+    LAST_DIAGNOSTICS["updated_at"] = get_ist_now().strftime("%H:%M:%S IST")
 
     return jsonify({
         "positions": positions,
@@ -4158,33 +4487,64 @@ def api_positions():
         "unrealised_pnl": unrealised_pnl,
         "order_engine": order_engine,
         "diagnostics": LAST_DIAGNOSTICS,
+        "auth": get_auth_status_payload(),
+        "error": err
+    })
+
+@app.route("/api/data", methods=["GET"])
+def api_data():
+    symbol = request.args.get("symbol", "NIFTY").upper()
+    selected_expiry = request.args.get("expiry", "ALL")
+    rows, spot_price, atm_strike, expiry, expiries, updated, pcr, t_ce, t_pe, error = process_option_data(symbol, selected_expiry)
+    return jsonify({
+        "symbol": symbol,
+        "spot_price": spot_price,
+        "atm_strike": atm_strike,
+        "expiry": expiry,
+        "expiries": expiries,
+        "updated": updated,
+        "pcr": pcr,
+        "total_ce_oi": t_ce,
+        "total_pe_oi": t_pe,
+        "rows": rows,
+        "auth": get_auth_status_payload(),
         "error": error
     })
 
 @app.route("/download_history", methods=["GET"])
 def download_history():
     symbol = request.args.get("symbol", "NIFTY").upper()
-    snapshots, _ = fetch_history_from_gsheet(symbol)
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["Time", "Symbol", "Price LTP", "ATM Strike", "PCR", "CE OI", "PE OI", "CE Chng OI", "PE Chng OI", "CE Vol", "PE Vol", "CE IV", "PE IV", "CE Delta", "PE Delta", "CE Theta", "PE Theta", "CE Vega", "PE Vega", "CE Gamma", "PE Gamma", "CE Bid", "PE Bid", "CE Ask", "PE Ask", "CE LTP", "PE LTP", "5 Min Signal", "15 Min Signal", "30 Min Signal", "1 HR Signal", "New Signal"])
-    for s in snapshots:
-        writer.writerow([s.get("datetime"), s.get("symbol"), s.get("spot_price"), s.get("atm_strike"), s.get("pcr"), s.get("ce_oi"), s.get("pe_oi"), s.get("ce_oi_chg"), s.get("pe_oi_chg"), s.get("ce_vol"), s.get("pe_vol"), s.get("ce_iv"), s.get("pe_iv"), s.get("ce_delta"), s.get("pe_delta"), s.get("ce_theta"), s.get("pe_theta"), s.get("ce_vega"), s.get("pe_vega"), s.get("ce_gamma"), s.get("pe_gamma"), s.get("ce_bid"), s.get("pe_bid"), s.get("ce_ask"), s.get("pe_ask"), s.get("ce_ltp"), s.get("pe_ltp"), s.get("signal_5m"), s.get("signal_15m"), s.get("signal_30m"), s.get("signal_1h"), s.get("new_signal")])
-    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={symbol}_GoogleSheet_History.csv"})
+    snapshots, error = fetch_history_from_gsheet(symbol)
+    if error:
+        return f"Error: {error}", 400
+    si = io.StringIO()
+    cw = csv.writer(si)
+    cw.writerow(["Time", "Symbol", "Price LTP", "ATM Strike", "PCR", "CE OI", "PE OI", "CE Chg in OI", "PE Chg in OI", "CE Vol", "PE Vol", "CE IV", "PE IV", "CE Delta", "PE Delta", "CE Theta", "PE Theta", "CE Vega", "PE Vega", "CE Gamma", "PE Gamma", "CE Bid", "PE Bid", "CE Ask", "PE Ask", "CE LTP", "PE LTP", "Min ROC (Buy)", "Max ROC (Sell)", "Cross ROC Sig", "Main Volatility", "New Signal", "5 Min Signal", "15 Min Signal", "30 Min Signal", "1 HR Signal"])
+    for r in snapshots:
+        cw.writerow([r["datetime"], r["symbol"], r["spot_price"], r["atm_strike"], r["pcr"], r["ce_oi"], r["pe_oi"], r["ce_oi_chg"], r["pe_oi_chg"], r["ce_vol"], r["pe_vol"], r["ce_iv"], r["pe_iv"], r["ce_delta"], r["pe_delta"], r["ce_theta"], r["pe_theta"], r["ce_vega"], r["pe_vega"], r["ce_gamma"], r["pe_gamma"], r["ce_bid"], r["pe_bid"], r["ce_ask"], r["pe_ask"], r["ce_ltp"], r["pe_ltp"], r.get("min_roc", 0), r.get("max_roc", 0), r.get("cross_roc", 0), r.get("main_volatility", 0), r.get("new_signal", ""), r.get("signal_5m", ""), r.get("signal_15m", ""), r.get("signal_30m", ""), r.get("signal_1h", "")])
+    output = io.BytesIO()
+    output.write(si.getvalue().encode("utf-8-sig"))
+    output.seek(0)
+    return Response(output, mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={symbol}_history.csv"})
 
 @app.route("/download", methods=["GET"])
 def download_csv():
     symbol = request.args.get("symbol", "NIFTY").upper()
     selected_expiry = request.args.get("expiry", "ALL")
     rows, spot_price, atm_strike, expiry, _, updated, pcr, t_ce, t_pe, error = process_option_data(symbol, selected_expiry)
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["Symbol", symbol, "Spot Price", spot_price, "ATM Strike", atm_strike, "Expiry", expiry, "PCR", pcr, "Updated", updated])
-    writer.writerow([])
-    writer.writerow(["CE_OI", "CE_Chg_OI", "CE_Vol", "CE_IV", "CE_Delta", "CE_Theta", "CE_Vega", "CE_Gamma", "CE_Bid", "CE_Ask", "CE_LTP", "Strike", "PE_LTP", "PE_Bid", "PE_Ask", "PE_Delta", "PE_Theta", "PE_Vega", "PE_Gamma", "PE_IV", "PE_Vol", "PE_Chg_OI", "PE_OI"])
+    if error:
+        return f"Error: {error}", 400
+    si = io.StringIO()
+    cw = csv.writer(si)
+    cw.writerow(["Symbol", symbol, "Spot Price", spot_price, "ATM Strike", atm_strike, "Expiry", expiry, "PCR", pcr, "Total Call OI", t_ce, "Total Put OI", t_pe, "Updated (IST)", updated])
+    cw.writerow([])
+    cw.writerow(["CE_OI", "CE_Chg_in_OI", "CE_Vol", "CE_IV", "CE_Delta", "CE_Theta", "CE_Vega", "CE_Gamma", "CE_Bid", "CE_Ask", "CE_LTP", "Strike_Price", "PE_LTP", "PE_Bid", "PE_Ask", "PE_Delta", "PE_Theta", "PE_Vega", "PE_Gamma", "PE_IV", "PE_Vol", "PE_Chg_in_OI", "PE_OI"])
     for r in rows:
-        writer.writerow([r["ce_oi"], r["ce_oi_chg"], r["ce_vol"], r["ce_iv"], r["ce_delta"], r["ce_theta"], r["ce_vega"], r["ce_gamma"], r["ce_bid"], r["ce_ask"], r["ce_ltp"], r["strike"], r["pe_ltp"], r["pe_bid"], r["pe_ask"], r["pe_delta"], r["pe_theta"], r["pe_vega"], r["pe_gamma"], r["pe_iv"], r["pe_vol"], r["pe_oi_chg"], r["pe_oi"]])
-    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={symbol}_OptionChain.csv"})
+        cw.writerow([r["ce_oi"], r["ce_oi_chg"], r["ce_vol"], r["ce_iv"], r["ce_delta"], r["ce_theta"], r["ce_vega"], r["ce_gamma"], r["ce_bid"], r["ce_ask"], r["ce_ltp"], r["strike"], r["pe_ltp"], r["pe_bid"], r["pe_ask"], r["pe_delta"], r["pe_theta"], r["pe_vega"], r["pe_gamma"], r["pe_iv"], r["pe_vol"], r["pe_oi_chg"], r["pe_oi"]])
+    output = io.BytesIO()
+    output.write(si.getvalue().encode("utf-8-sig"))
+    output.seek(0)
+    return Response(output, mimetype="text/csv", headers={"Content-Disposition": f"attachment; filename={symbol}_OptionChain.csv"})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)), debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
