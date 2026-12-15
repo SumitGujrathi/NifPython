@@ -1877,7 +1877,7 @@ def fetch_single_expiry_chain(instrument_key, expiry_date, headers, use_cache=Tr
             return expiry_date, CHAIN_CACHE[cache_key]["data"]
     return expiry_date, []
 
-def fetch_option_chain(symbol, selected_expiry="ALL"):
+def fetch_option_chain(symbol, selected_expiry="ALL EXPIRIES (CONSOLIDATED)"):
     token = get_valid_token()
     if not token:
         detail = AUTH_STATE.get("last_error") or "Please authenticate on the /positions page."
@@ -1889,7 +1889,7 @@ def fetch_option_chain(symbol, selected_expiry="ALL"):
         if exp_err or not expiries:
             return None, None, [], exp_err or "No option contract expiries found."
 
-        clean_exp = str(selected_expiry).strip().upper() if selected_expiry else "ALL"
+        clean_exp = str(selected_expiry).strip().upper() if selected_expiry else "ALL EXPIRIES (CONSOLIDATED)"
         if clean_exp in ("ALL", "ALL EXPIRIES (CONSOLIDATED)") or clean_exp not in expiries:
             results_dict = {}
             with ThreadPoolExecutor(max_workers=4) as ex:
@@ -1908,7 +1908,7 @@ def fetch_option_chain(symbol, selected_expiry="ALL"):
     except Exception as e:
         return None, None, [], f"Exception during fetch: {e}"
 
-def process_option_data(symbol, selected_expiry="ALL"):
+def process_option_data(symbol, selected_expiry="ALL EXPIRIES (CONSOLIDATED)"):
     chain_data, current_expiry, expiries, error = fetch_option_chain(symbol, selected_expiry)
     updated_time = get_ist_now().strftime("%d/%m/%Y %H:%M:%S IST")
     if error or not chain_data:
@@ -1974,7 +1974,7 @@ def process_option_data(symbol, selected_expiry="ALL"):
     pcr = round(t_pe / t_ce, 2) if t_ce > 0 else 0
     return rows, spot_price, atm_strike, current_expiry, expiries, updated_time, pcr, t_ce, t_pe, None
 
-# --- MAIN TABLE TEMPLATE (NO AUTH BUTTONS HERE) ---
+# --- ORIGINAL TABLE VIEW TEMPLATE (EXACT PREVIOUS SETTINGS, NO AUTH BUTTONS) ---
 MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
 <html>
 <head>
@@ -2004,7 +2004,7 @@ MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
         .greek-col, .order-col { font-size: 12px; color: #495057; }
         .strike-normal { background-color: #e2e8f0; font-weight: bold; }
         .atm-spot { background-color: #facc15 !important; color: #000 !important; font-weight: bold; font-size: 14px; border: 2px solid #ca8a04 !important; }
-        .error-msg { color: #991b1b; font-weight: bold; padding: 14px 16px; background: #fee2e2; border: 1px solid #ef4444; border-radius: 6px; margin-bottom: 14px; }
+        .error-msg { color: #dc3545; font-weight: bold; padding: 15px; background: #f8d7da; border-radius: 6px; margin-bottom: 14px; }
     </style>
 </head>
 <body>
@@ -2028,7 +2028,7 @@ MAIN_HTML_TEMPLATE = """<!DOCTYPE html>
                 <input type="hidden" name="symbol" value="{{ symbol }}">
                 <label style="font-weight: bold; color: #334155;">Select Expiry:</label>
                 <select name="expiry" onchange="this.form.submit()">
-                    <option value="ALL" {% if expiry == 'ALL EXPIRIES (CONSOLIDATED)' or expiry == 'ALL' or not expiry %}selected{% endif %}>★ ALL EXPIRIES (CONSOLIDATED)</option>
+                    <option value="ALL EXPIRIES (CONSOLIDATED)" {% if expiry == 'ALL EXPIRIES (CONSOLIDATED)' or expiry == 'ALL' or not expiry %}selected{% endif %}>★ ALL EXPIRIES (CONSOLIDATED)</option>
                     {% for exp in expiries %}<option value="{{ exp }}" {% if exp == expiry %}selected{% endif %}>{{ exp }}</option>{% endfor %}
                 </select>
             </form>
@@ -2174,7 +2174,7 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
 
         <label style="color: #94a3b8; font-weight: bold; margin-left: 10px;">Expiry:</label>
         <select id="expirySelector" onchange="switchExpiry(this.value)">
-            <option value="ALL" {% if expiry == 'ALL EXPIRIES (CONSOLIDATED)' or expiry == 'ALL' or not expiry %}selected{% endif %}>★ ALL EXPIRIES (CONSOLIDATED)</option>
+            <option value="ALL EXPIRIES (CONSOLIDATED)" {% if expiry == 'ALL EXPIRIES (CONSOLIDATED)' or expiry == 'ALL' or not expiry %}selected{% endif %}>★ ALL EXPIRIES (CONSOLIDATED)</option>
             {% for exp in expiries %}<option value="{{ exp }}" {% if exp == expiry %}selected{% endif %}>{{ exp }}</option>{% endfor %}
         </select>
 
@@ -2514,7 +2514,6 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
                 const chart = getChartInstance(chartKey);
                 if (!chart) return;
 
-                // Track exact cursor Y for full crosshair (horizontal + vertical lines)
                 const rect = canvas.getBoundingClientRect();
                 chart._hoverCursorY = e.clientY - rect.top;
                 chart._hoverCursorX = e.clientX - rect.left;
@@ -2595,7 +2594,6 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
                 ctx.strokeStyle = 'rgba(248, 250, 252, 0.58)';
                 ctx.setLineDash([4, 4]);
 
-                // Vertical Crosshair Line
                 if (hasActiveX) {
                     const x = active[0].element.x;
                     if (x >= chartArea.left && x <= chartArea.right) {
@@ -2606,7 +2604,6 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
                     }
                 }
 
-                // Horizontal Crosshair Line
                 if (hasCursorY) {
                     ctx.beginPath();
                     ctx.moveTo(chartArea.left, cursorY);
@@ -2803,7 +2800,7 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
         function switchSymbol(newSym) {
             currentSymbol = newSym;
             document.getElementById("downloadHistoryBtn").href = `/download_history?symbol=${newSym}`;
-            window.location.href = `/analysis?symbol=${newSym}&expiry=${currentExpiry}`;
+            window.location.href = `/analysis?symbol=${newSym}&expiry=${encodeURIComponent(currentExpiry)}`;
         }
 
         function switchExpiry(newExp) {
@@ -3167,7 +3164,7 @@ ANALYSIS_HTML_TEMPLATE = """<!DOCTYPE html>
         function fetchOptionChainData() {
             if (dataAbortCtrl) dataAbortCtrl.abort();
             dataAbortCtrl = new AbortController();
-            return fetch(`/api/data?symbol=${currentSymbol}&expiry=${currentExpiry}`, { signal: dataAbortCtrl.signal })
+            return fetch(`/api/data?symbol=${currentSymbol}&expiry=${encodeURIComponent(currentExpiry)}`, { signal: dataAbortCtrl.signal })
                 .then(r => r.json())
                 .then(data => renderPageData(data))
                 .catch(e => { if (e.name !== 'AbortError') console.error(e); });
@@ -3338,7 +3335,7 @@ POSITIONS_LOGIN_HTML_TEMPLATE = """<!DOCTYPE html>
             </div>
             <button type="submit" class="btn-unlock">🔓 Unlock Positions Dashboard</button>
         </form>
-        <a href="/" class="back-link">← Back to Option Chain</a>
+        <a href="/?symbol=NIFTY&expiry=ALL%20EXPIRIES%20(CONSOLIDATED)" class="back-link">← Back to Option Chain</a>
     </div>
     <script>
         function togglePw() {
@@ -4031,7 +4028,7 @@ def index():
     if exchange_oauth_code_if_present() and request.args.get("state") == "positions":
         return redirect("/positions")
     symbol = request.args.get("symbol", "NIFTY").upper()
-    selected_expiry = request.args.get("expiry", "ALL")
+    selected_expiry = request.args.get("expiry", "ALL EXPIRIES (CONSOLIDATED)")
     rows, spot_price, atm_strike, expiry, expiries, updated, pcr, t_ce, t_pe, error = process_option_data(symbol, selected_expiry)
     return render_template_string(
         MAIN_HTML_TEMPLATE,
@@ -4051,7 +4048,7 @@ def index():
 @app.route("/analysis", methods=["GET"])
 def analysis():
     symbol = request.args.get("symbol", "NIFTY").upper()
-    selected_expiry = request.args.get("expiry", "ALL")
+    selected_expiry = request.args.get("expiry", "ALL EXPIRIES (CONSOLIDATED)")
     token = get_valid_token()
     expiries = []
     if token:
@@ -4192,35 +4189,23 @@ def api_modify_order():
         except (TypeError, ValueError):
             return jsonify({"success": False, "message": "Invalid numeric values for GTT order."})
 
-        if qty <= 0 or entry_p <= 0:
-            return jsonify({"success": False, "message": "Quantity and Entry Price must be > 0."})
-
         _, _, gtt_orders, _, _, _, err = fetch_upstox_positions()
         if err:
-            return jsonify({"success": False, "message": f"Fetch GTT failed: {err}"})
-        target_gtt = next((g for g in gtt_orders if str(g.get("gtt_order_id", "")) == gtt_id), None)
+            return jsonify({"success": False, "message": err})
+        target_gtt = next((g for g in gtt_orders if str(g.get("gtt_order_id")) == gtt_id), None)
         if not target_gtt:
-            return jsonify({"success": False, "message": f"GTT {gtt_id} not found or already closed."})
+            return jsonify({"success": False, "message": f"Active GTT {gtt_id} not found."})
 
         ok, msg = modify_upstox_gtt_sl_target(
             target_gtt,
-            new_sl=round_tick(sl_p) if sl_p > 0 else 0,
-            new_target=round_tick(tgt_p) if tgt_p > 0 else 0,
-            new_entry=round_tick(entry_p),
-            new_qty=qty
+            new_sl=(sl_p if sl_p > 0 else None),
+            new_target=(tgt_p if tgt_p > 0 else None),
+            new_entry=(entry_p if entry_p > 0 else None),
+            new_qty=(qty if qty > 0 else None)
         )
-        if ok:
-            ts_sym = str(target_gtt.get("trading_symbol", "")).strip().upper()
-            if ts_sym:
-                tsl_state = load_dynamic_tsl_state()
-                rec = tsl_state.get("contracts", {}).get(ts_sym)
-                if rec:
-                    rec["current_sl"] = round_tick(sl_p) if sl_p > 0 else None
-                    rec["current_target"] = round_tick(tgt_p) if tgt_p > 0 else None
-                    save_dynamic_tsl_state(tsl_state)
         return jsonify({"success": ok, "message": msg})
 
-    return jsonify({"success": False, "message": "Unknown order kind. Expected REGULAR or GTT."})
+    return jsonify({"success": False, "message": "Unknown modification kind. Expected REGULAR or GTT."})
 
 @app.route("/api/cancel_open_order", methods=["POST"])
 @require_positions_auth
@@ -4246,7 +4231,6 @@ def api_cancel_open_order():
 def api_manual_order_action():
     body = request.get_json(silent=True) or {}
     action = str(body.get("action", "")).upper()
-
     with ORDER_EXECUTION_LOCK:
         state = load_auto_order_state()
         if action == "CANCEL":
@@ -4254,48 +4238,33 @@ def api_manual_order_action():
             if sig and sig not in state["cancelled_signatures"]:
                 state["cancelled_signatures"].append(sig)
                 save_auto_order_state(state)
-            return jsonify({"success": True, "message": "Order preview cancelled. It will not execute until values change in DASHBOARD."})
-
+            return jsonify({"success": True, "message": "Manual order cancelled & dismissed."})
         if action == "RESET":
             state["cancelled_signatures"] = []
             save_auto_order_state(state)
-            return jsonify({"success": True, "message": "Cancelled order preview restored."})
-
+            return jsonify({"success": True, "message": "Cancelled order preview reset."})
         if action == "PLACE":
             cfg, cfg_err = fetch_dashboard_order_config(force_fresh=True)
             if cfg_err or not cfg:
-                return jsonify({"success": False, "message": f"Cannot read DASHBOARD sheet: {cfg_err}"})
-
+                return jsonify({"success": False, "message": cfg_err or "Failed to read DASHBOARD sheet."})
+            if cfg["want_to_trade"] != "YES":
+                return jsonify({"success": False, "message": "Blocked: Want to Trade (B17) is not YES."})
+            positions, orders, gtt_orders, _, _, _, pos_err = fetch_upstox_positions()
+            if pos_err:
+                return jsonify({"success": False, "message": f"Position check failed: {pos_err}"})
+            guard = evaluate_trade_guards(cfg["symbol"], cfg["option_type"], cfg["max_active_trades"], positions, orders, gtt_orders, state.get("recent_submissions", {}))
+            if not guard["allowed"]:
+                return jsonify({"success": False, "message": guard["reason"]})
             evaluated = body.get("evaluated_order")
             if not evaluated:
                 evaluated, eval_err = prepare_evaluated_order(cfg)
-                if eval_err or not evaluated:
-                    return jsonify({"success": False, "message": f"Order preparation error: {eval_err}"})
-
-            positions, orders, gtt_orders, _, _, _, pos_err = fetch_upstox_positions()
-            if pos_err:
-                return jsonify({"success": False, "message": f"Cannot verify active trades: {pos_err}"})
-
-            guard = evaluate_trade_guards(
-                evaluated["symbol"],
-                evaluated["option_type"],
-                cfg["max_active_trades"],
-                positions,
-                orders,
-                gtt_orders,
-                state.get("recent_submissions", {})
-            )
-            if not guard["allowed"]:
-                return jsonify({"success": False, "message": guard["reason"]})
-
+                if eval_err:
+                    return jsonify({"success": False, "message": eval_err})
             ok, msg, is_ip_err = submit_upstox_evaluated_order(evaluated)
             if ok:
-                now_ts = get_ist_now().timestamp()
-                state["recent_submissions"][evaluated["signature"]] = now_ts
-                state["recent_submissions"][evaluated["duplicate_key"]] = now_ts
+                state["recent_submissions"][evaluated["duplicate_key"]] = time.time()
                 save_auto_order_state(state)
             return jsonify({"success": ok, "message": msg, "show_static_ip_bar": is_ip_err})
-
     return jsonify({"success": False, "message": "Invalid action."})
 
 @app.route("/api/positions", methods=["GET"])
@@ -4305,175 +4274,138 @@ def api_positions():
     with ThreadPoolExecutor(max_workers=2) as ex:
         fut_pos = ex.submit(fetch_upstox_positions)
         fut_cfg = ex.submit(fetch_dashboard_order_config, False)
-        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, error = fut_pos.result()
+        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, err = fut_pos.result()
         cfg, cfg_err = fut_cfg.result()
 
     now_ist = get_ist_now()
-    sheet_synced_at = now_ist.strftime("%H:%M:%S IST")
+    ist_str = now_ist.strftime("%H:%M:%S IST")
 
-    tsl_updates = []
-    if not error and (positions or gtt_orders):
-        tsl_updates = process_dynamic_sl_and_target(
-            positions,
-            gtt_orders,
-            cfg.get("sl_percent") if cfg else None,
-            cfg.get("target_percent") if cfg else None
-        )
-
-    engine_state = {
+    order_engine = {
         "signal_exit_b7": cfg["signal_exit_b7"] if cfg else "NO",
         "auto_exit_320_b8": cfg["auto_exit_320_b8"] if cfg else "NO",
         "manual_order": cfg["manual_order"] if cfg else "Manual",
         "want_to_trade": cfg["want_to_trade"] if cfg else "NO",
+        "exit_condition": cfg.get("exit_condition", "NONE") if cfg else "NONE",
         "max_active_trades": cfg["max_active_trades"] if cfg else 1,
-        "exit_condition": (cfg.get("exit_condition") or "NONE") if cfg else "NONE",
         "active_trade_count": 0,
-        "sheet_synced_at": sheet_synced_at,
-        "status_message": "",
+        "sheet_synced_at": ist_str,
+        "status_message": cfg_err or "",
         "show_manual_panel": False,
-        "guard_blocked": False,
-        "guard_reason": "",
         "evaluated_order": None,
         "is_cancelled": False,
+        "guard_blocked": False,
+        "guard_reason": "",
         "auto_execution_notice": None,
         "auto_execution_ok": False,
         "exit_execution_notice": None,
         "exit_execution_ok": False,
         "show_static_ip_bar": False,
-        "tsl_updates": tsl_updates
+        "tsl_updates": []
     }
 
-    if cfg_err or not cfg:
-        engine_state["status_message"] = f"DASHBOARD Sheet Warning: {cfg_err}"
-    else:
+    if not err:
         with ORDER_EXECUTION_LOCK:
             state = load_auto_order_state()
             exit_cooldowns = state.setdefault("exit_cooldowns", {})
-            now_ts = now_ist.timestamp()
-            exit_cond = (cfg.get("exit_condition") or "").strip().upper()
-            sig_exit_b7_enabled = (cfg.get("signal_exit_b7") == "YES")
-            auto_exit_320_enabled = (cfg.get("auto_exit_320_b8") == "YES")
-            is_after_320_pm = (now_ist.hour > 15) or (now_ist.hour == 15 and now_ist.minute >= 20)
 
-            exit_triggered = False
+            if cfg:
+                exit_cond = str(cfg.get("exit_condition", "")).strip().upper()
+                signal_exit_enabled = (cfg.get("signal_exit_b7") == "YES")
+                auto_exit_320_enabled = (cfg.get("auto_exit_320_b8") == "YES")
+                target_sym = cfg.get("symbol", "NIFTY")
+                is_320_pm = (now_ist.hour > 15) or (now_ist.hour == 15 and now_ist.minute >= 20)
 
-            if auto_exit_320_enabled and is_after_320_pm:
-                has_any_open = (
-                    any((p.get("quantity", 0) or 0) != 0 for p in positions)
-                    or any(str(o.get("status", "")).strip().lower() in OPEN_ORDER_STATUSES for o in orders)
-                    or any(str(g.get("status", "")).strip().lower() in OPEN_ORDER_STATUSES for g in gtt_orders)
-                )
-                if has_any_open:
-                    cd_key = "AUTO_320PM_ALL"
-                    last_exit_ts = float(exit_cooldowns.get(cd_key, 0.0) or 0.0)
-                    if (now_ts - last_exit_ts) >= 12.0:
-                        exit_cooldowns[cd_key] = now_ts
-                        save_auto_order_state(state)
+                if auto_exit_320_enabled and is_320_pm:
+                    last_320_ts = float(exit_cooldowns.get("AUTO_EXIT_320_ALL", 0))
+                    if (time.time() - last_320_ts) > 15:
                         ex_ok, ex_msg = execute_targeted_or_full_exit(
                             positions, orders, gtt_orders,
                             target_underlying=None,
                             target_opt_type=None,
-                            only_options=False
+                            only_options=True
                         )
                         if ex_msg:
-                            exit_triggered = True
-                            engine_state["exit_execution_ok"] = bool(ex_ok)
-                            engine_state["exit_execution_notice"] = f"⏰ 3:20 PM Auto Square-Off (B8=YES): {ex_msg}"
-                            engine_state["status_message"] = f"3:20 PM Auto Exit Executed: {ex_msg}"
+                            exit_cooldowns["AUTO_EXIT_320_ALL"] = time.time()
+                            save_auto_order_state(state)
+                            order_engine["exit_execution_notice"] = f"⏰ 3:20 PM Auto Square-Off (B8=YES): {ex_msg}"
+                            order_engine["exit_execution_ok"] = bool(ex_ok)
                             positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, _ = fetch_upstox_positions()
 
-            if not exit_triggered and sig_exit_b7_enabled and exit_cond in ("BE", "SE"):
-                target_opt = "CE" if exit_cond == "BE" else "PE"
-                target_sym = cfg["symbol"]
-                cd_key = f"EXIT_{target_sym}_{target_opt}"
-                last_exit_ts = float(exit_cooldowns.get(cd_key, 0.0) or 0.0)
+                elif signal_exit_enabled and exit_cond in ("BE", "SE"):
+                    opt_to_exit = "CE" if exit_cond == "BE" else "PE"
+                    cool_key = f"EXIT_{target_sym}_{exit_cond}"
+                    last_exit_ts = float(exit_cooldowns.get(cool_key, 0))
+                    if (time.time() - last_exit_ts) > 8:
+                        ex_ok, ex_msg = execute_targeted_or_full_exit(
+                            positions, orders, gtt_orders,
+                            target_underlying=target_sym,
+                            target_opt_type=opt_to_exit,
+                            only_options=True
+                        )
+                        if ex_msg:
+                            exit_cooldowns[cool_key] = time.time()
+                            save_auto_order_state(state)
+                            order_engine["exit_execution_notice"] = f"🚪 Exit Triggered (B7=YES & B29={exit_cond} → {target_sym} {opt_to_exit}): {ex_msg}"
+                            order_engine["exit_execution_ok"] = bool(ex_ok)
+                            positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, _ = fetch_upstox_positions()
 
-                if (now_ts - last_exit_ts) >= 12.0:
-                    ex_ok, ex_msg = execute_targeted_or_full_exit(
-                        positions, orders, gtt_orders,
-                        target_underlying=target_sym,
-                        target_opt_type=target_opt,
-                        only_options=True
-                    )
-                    if ex_msg:
-                        exit_triggered = True
-                        exit_cooldowns[cd_key] = now_ts
-                        save_auto_order_state(state)
-                        engine_state["exit_execution_ok"] = bool(ex_ok)
-                        engine_state["exit_execution_notice"] = f"🛑 Signal Exit ({exit_cond} → Close {target_sym} {target_opt}): {ex_msg}"
-                        engine_state["status_message"] = f"Signal Exit Executed ({exit_cond} → {target_sym} {target_opt}): {ex_msg}"
-                        positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, _ = fetch_upstox_positions()
-                    else:
-                        engine_state["status_message"] = f"Exit Condition B29={exit_cond} (B7=YES) — No open {target_sym} {target_opt} position/order found."
-                else:
-                    engine_state["status_message"] = f"Exit Condition B29={exit_cond} processed ({target_sym} {target_opt})."
-            elif not exit_triggered and not sig_exit_b7_enabled and exit_cond in ("BE", "SE"):
-                engine_state["status_message"] = f"B29={exit_cond} detected, but Signal Exit (B7) is NO — Exit skipped."
-
-            guard = evaluate_trade_guards(
-                cfg["symbol"],
-                cfg["option_type"],
-                cfg["max_active_trades"],
-                positions,
-                orders,
-                gtt_orders,
-                state.get("recent_submissions", {})
+            order_engine["tsl_updates"] = process_dynamic_sl_and_target(
+                positions, gtt_orders,
+                default_sl_pct=cfg["sl_percent"] if cfg else None,
+                default_target_pct=cfg["target_percent"] if cfg else None
             )
-            engine_state["active_trade_count"] = guard["active_count"]
 
-            if not exit_triggered:
+            if cfg:
+                guard = evaluate_trade_guards(
+                    cfg["symbol"], cfg["option_type"], cfg["max_active_trades"],
+                    positions, orders, gtt_orders, state.get("recent_submissions", {})
+                )
+                order_engine["active_trade_count"] = guard["active_count"]
+                order_engine["max_active_trades"] = guard["max_active_trades"]
+
                 if cfg["want_to_trade"] != "YES":
-                    if not engine_state["status_message"]:
-                        engine_state["status_message"] = "Want to Trade (B17) is NO — Standby."
+                    order_engine["status_message"] = "Waiting: 'Want to Trade' (B17) is NO."
                 elif not guard["allowed"]:
-                    engine_state["guard_blocked"] = True
-                    engine_state["guard_reason"] = guard["reason"]
-                    engine_state["status_message"] = guard["reason"]
+                    order_engine["guard_blocked"] = True
+                    order_engine["guard_reason"] = guard["reason"]
+                    order_engine["status_message"] = guard["reason"]
                     if cfg["manual_order"] == "Manual":
                         ev, _ = prepare_evaluated_order(cfg)
                         if ev and ev["signature"] not in state.get("cancelled_signatures", []):
-                            engine_state["evaluated_order"] = ev
-                            engine_state["show_manual_panel"] = True
+                            order_engine["show_manual_panel"] = True
+                            order_engine["evaluated_order"] = ev
                 else:
                     evaluated, eval_err = prepare_evaluated_order(cfg)
-                    if eval_err or not evaluated:
-                        engine_state["status_message"] = f"Order Validation: {eval_err}"
-                    else:
-                        sig = evaluated["signature"]
-                        dup_key = evaluated["duplicate_key"]
-                        engine_state["evaluated_order"] = evaluated
-
-                        if cfg["manual_order"] == "Manual":
-                            if sig in state.get("cancelled_signatures", []):
-                                engine_state["is_cancelled"] = True
-                                engine_state["status_message"] = "Manual order preview cancelled by user."
-                            else:
-                                engine_state["show_manual_panel"] = True
-                                engine_state["status_message"] = f"Manual Mode: Review & click Place Order ({evaluated['symbol']} {evaluated['selected_strike']} {evaluated['option_type']})."
-                        else:
-                            last_sub_ts = max(
-                                float(state["recent_submissions"].get(sig, 0) or 0),
-                                float(state["recent_submissions"].get(dup_key, 0) or 0)
-                            )
-                            if (now_ts - last_sub_ts) < DUPLICATE_COOLDOWN_SECONDS:
-                                rem_wait = DUPLICATE_COOLDOWN_SECONDS - (now_ts - last_sub_ts)
-                                engine_state["status_message"] = f"Auto Mode: {evaluated['symbol']} {evaluated['option_type']} in 1-hr cooldown ({format_duration_hm(rem_wait)} left)."
+                    if eval_err:
+                        order_engine["status_message"] = f"Order Check: {eval_err}"
+                    elif evaluated:
+                        sig, dup_key = evaluated["signature"], evaluated["duplicate_key"]
+                        if cfg["manual_order"] == "Auto":
+                            last_sub = float(state.get("recent_submissions", {}).get(dup_key, 0))
+                            if (time.time() - last_sub) < DUPLICATE_COOLDOWN_SECONDS:
+                                rem = DUPLICATE_COOLDOWN_SECONDS - (time.time() - last_sub)
+                                order_engine["status_message"] = f"Auto Mode: Cooldown active ({format_duration_hm(rem)} left)."
                             else:
                                 ok, msg, is_ip_err = submit_upstox_evaluated_order(evaluated)
-                                engine_state["auto_execution_ok"] = ok
-                                engine_state["auto_execution_notice"] = ("🤖 AUTO ORDER PLACED: " if ok else "🤖 AUTO ORDER FAILED: ") + msg
-                                engine_state["show_static_ip_bar"] = is_ip_err
+                                state.setdefault("recent_submissions", {})[dup_key] = time.time()
+                                save_auto_order_state(state)
+                                order_engine["auto_execution_notice"] = ("🤖 Auto Order Executed: " if ok else "⚠️ Auto Order Failed: ") + msg
+                                order_engine["auto_execution_ok"] = ok
+                                order_engine["show_static_ip_bar"] = is_ip_err
+                                order_engine["status_message"] = msg
                                 if ok:
-                                    state["recent_submissions"][sig] = now_ts
-                                    state["recent_submissions"][dup_key] = now_ts
-                                    save_auto_order_state(state)
-                                    engine_state["active_trade_count"] += 1
-                                    engine_state["status_message"] = "Auto Mode: Order executed successfully!"
-                                else:
-                                    engine_state["status_message"] = f"Auto Mode Failed: {msg}"
+                                    positions, orders, gtt_orders, total_pnl, realised_pnl, unrealised_pnl, _ = fetch_upstox_positions()
+                        else:
+                            if sig in state.get("cancelled_signatures", []):
+                                order_engine["is_cancelled"] = True
+                                order_engine["status_message"] = "Manual Order was cancelled for current sheet parameters."
+                            else:
+                                order_engine["show_manual_panel"] = True
+                                order_engine["evaluated_order"] = evaluated
+                                order_engine["status_message"] = f"Ready for Manual Approval ({guard['active_count']}/{guard['max_active_trades']} active)."
 
     LAST_DIAGNOSTICS["total_cycle_ms"] = int((time.time() - cycle_t0) * 1000)
-    LAST_DIAGNOSTICS["updated_at"] = sheet_synced_at
+    LAST_DIAGNOSTICS["updated_at"] = ist_str
 
     return jsonify({
         "positions": positions,
@@ -4482,15 +4414,15 @@ def api_positions():
         "total_pnl": total_pnl,
         "realised_pnl": realised_pnl,
         "unrealised_pnl": unrealised_pnl,
-        "error": error,
-        "order_engine": engine_state,
+        "error": err,
+        "order_engine": order_engine,
         "diagnostics": LAST_DIAGNOSTICS
     })
 
 @app.route("/api/data", methods=["GET"])
 def api_data():
     symbol = request.args.get("symbol", "NIFTY").upper()
-    selected_expiry = request.args.get("expiry", "ALL")
+    selected_expiry = request.args.get("expiry", "ALL EXPIRIES (CONSOLIDATED)")
     rows, spot_price, atm_strike, expiry, expiries, updated, pcr, t_ce, t_pe, error = process_option_data(symbol, selected_expiry)
     return jsonify({
         "rows": rows,
@@ -4505,66 +4437,30 @@ def api_data():
         "error": error
     })
 
-@app.route("/download_history")
-def download_history():
-    symbol = request.args.get("symbol", "NIFTY").upper()
-    snapshots, error = fetch_history_from_gsheet(symbol)
-    if error or not snapshots:
-        return f"No historical snapshots available to download: {error}", 400
-    si = io.StringIO()
-    cw = csv.writer(si)
-    cw.writerow([
-        "Datetime", "Symbol", "Spot_Price", "ATM_Strike", "PCR",
-        "CE_OI", "PE_OI", "CE_OI_Chg", "PE_OI_Chg", "CE_Vol", "PE_Vol",
-        "CE_IV", "PE_IV", "CE_Delta", "PE_Delta", "CE_Theta", "PE_Theta",
-        "CE_Vega", "PE_Vega", "CE_Gamma", "PE_Gamma",
-        "CE_Bid", "PE_Bid", "CE_Ask", "PE_Ask", "CE_LTP", "PE_LTP",
-        "Min_ROC_Buy", "Max_ROC_Sell", "Cross_ROC_Sig", "Main_Volatility", "New_Signal",
-        "5_Min_Signal", "15_Min_Signal", "30_Min_Signal", "1_Hr_Signal"
-    ])
-    for s in snapshots:
-        cw.writerow([
-            s.get("datetime"), s.get("symbol"), s.get("spot_price"), s.get("atm_strike"), s.get("pcr"),
-            s.get("ce_oi"), s.get("pe_oi"), s.get("ce_oi_chg"), s.get("pe_oi_chg"), s.get("ce_vol"), s.get("pe_vol"),
-            s.get("ce_iv"), s.get("pe_iv"), s.get("ce_delta"), s.get("pe_delta"), s.get("ce_theta"), s.get("pe_theta"),
-            s.get("ce_vega"), s.get("pe_vega"), s.get("ce_gamma"), s.get("pe_gamma"),
-            s.get("ce_bid"), s.get("pe_bid"), s.get("ce_ask"), s.get("pe_ask"), s.get("ce_ltp"), s.get("pe_ltp"),
-            s.get("min_roc"), s.get("max_roc"), s.get("cross_roc"), s.get("main_volatility"), s.get("new_signal"),
-            s.get("signal_5m"), s.get("signal_15m"), s.get("signal_30m"), s.get("signal_1h")
-        ])
-    return Response(
-        si.getvalue(),
-        mimetype="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={symbol}_GoogleSheet_Snapshots.csv"}
-    )
-
-@app.route("/download")
+@app.route("/download", methods=["GET"])
 def download_csv():
     symbol = request.args.get("symbol", "NIFTY").upper()
-    selected_expiry = request.args.get("expiry", "ALL")
-    rows, _, _, expiry, _, _, pcr, _, _, error = process_option_data(symbol, selected_expiry)
-    if error or not rows:
-        return f"Error generating CSV: {error}", 400
-    si = io.StringIO()
-    cw = csv.writer(si)
-    cw.writerow([
-        "Symbol", "Expiry", "PCR", "CE_OI", "CE_Chg_OI", "CE_Vol", "CE_IV",
-        "CE_Delta", "CE_Theta", "CE_Vega", "CE_Gamma", "CE_Bid", "CE_Ask", "CE_LTP",
-        "Strike", "PE_LTP", "PE_Bid", "PE_Ask", "PE_Delta", "PE_Theta", "PE_Vega",
-        "PE_Gamma", "PE_IV", "PE_Vol", "PE_Chg_OI", "PE_OI"
-    ])
+    selected_expiry = request.args.get("expiry", "ALL EXPIRIES (CONSOLIDATED)")
+    rows, spot_price, atm_strike, expiry, expiries, updated, pcr, t_ce, t_pe, error = process_option_data(symbol, selected_expiry)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Symbol", symbol, "Expiry", expiry, "Spot Price", spot_price, "ATM", atm_strike, "PCR", pcr, "Updated IST", updated])
+    writer.writerow([])
+    writer.writerow(["CE_OI", "CE_Chg_OI", "CE_Vol", "CE_IV", "CE_Delta", "CE_Theta", "CE_Vega", "CE_Gamma", "CE_Bid", "CE_Ask", "CE_LTP", "STRIKE", "PE_LTP", "PE_Bid", "PE_Ask", "PE_Delta", "PE_Theta", "PE_Vega", "PE_Gamma", "PE_IV", "PE_Vol", "PE_Chg_OI", "PE_OI"])
     for r in rows:
-        cw.writerow([
-            symbol, expiry, pcr, r["ce_oi"], r["ce_oi_chg"], r["ce_vol"], r["ce_iv"],
-            r["ce_delta"], r["ce_theta"], r["ce_vega"], r["ce_gamma"], r["ce_bid"], r["ce_ask"], r["ce_ltp"],
-            r["strike"], r["pe_ltp"], r["pe_bid"], r["pe_ask"], r["pe_delta"], r["pe_theta"], r["pe_vega"],
-            r["pe_gamma"], r["pe_iv"], r["pe_vol"], r["pe_oi_chg"], r["pe_oi"]
-        ])
-    return Response(
-        si.getvalue(),
-        mimetype="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={symbol}_OptionChain.csv"}
-    )
+        writer.writerow([r["ce_oi"], r["ce_oi_chg"], r["ce_vol"], r["ce_iv"], r["ce_delta"], r["ce_theta"], r["ce_vega"], r["ce_gamma"], r["ce_bid"], r["ce_ask"], r["ce_ltp"], r["strike"], r["pe_ltp"], r["pe_bid"], r["pe_ask"], r["pe_delta"], r["pe_theta"], r["pe_vega"], r["pe_gamma"], r["pe_iv"], r["pe_vol"], r["pe_oi_chg"], r["pe_oi"]])
+    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={symbol}_{expiry}_Pro_OptionChain.csv"})
+
+@app.route("/download_history", methods=["GET"])
+def download_history():
+    symbol = request.args.get("symbol", "NIFTY").upper()
+    snapshots, _ = fetch_history_from_gsheet(symbol, sheet_name=symbol)
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Time", "Symbol", "Spot_Price", "ATM", "PCR", "CE_OI", "PE_OI", "CE_OI_Chg", "PE_OI_Chg", "CE_Vol", "PE_Vol", "CE_IV", "PE_IV", "CE_Delta", "PE_Delta", "CE_Theta", "PE_Theta", "CE_Vega", "PE_Vega", "CE_Gamma", "PE_Gamma", "CE_Bid", "PE_Bid", "CE_Ask", "PE_Ask", "CE_LTP", "PE_LTP", "Min_ROC", "Max_ROC", "Cross_ROC", "Main_Volatility", "New_Signal", "5_Min_Signal", "15_Min_Signal", "30_Min_Signal", "1_Hr_Signal"])
+    for s in snapshots:
+        writer.writerow([s["datetime"], s["symbol"], s["spot_price"], s["atm_strike"], s["pcr"], s["ce_oi"], s["pe_oi"], s["ce_oi_chg"], s["pe_oi_chg"], s["ce_vol"], s["pe_vol"], s["ce_iv"], s["pe_iv"], s["ce_delta"], s["pe_delta"], s["ce_theta"], s["pe_theta"], s["ce_vega"], s["pe_vega"], s["ce_gamma"], s["pe_gamma"], s["ce_bid"], s["pe_bid"], s["ce_ask"], s["pe_ask"], s["ce_ltp"], s["pe_ltp"], s.get("min_roc", 0), s.get("max_roc", 0), s.get("cross_roc", 0), s.get("main_volatility", 0), s.get("new_signal", ""), s.get("signal_5m", ""), s.get("signal_15m", ""), s.get("signal_30m", ""), s.get("signal_1h", "")])
+    return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={symbol}_GoogleSheet_History.csv"})
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
